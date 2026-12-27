@@ -27,7 +27,7 @@ pub use kivio_work::bots::remote::{
 fn authorize(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
     let bot = thread.bot_id.as_deref().ok_or("跨设备发信需要 Bot 会话")?;
     if thread.archived
-        || infer_caller_mode_limit(app, thread) != PeerAccessLevel::FullAccess
+        || !infer_caller_mode_limit(app, thread).can_write()
         || app
             .try_state::<OrchestrationQueue>()
             .is_none_or(|q| q.owner(&thread.id).is_some())
@@ -40,6 +40,79 @@ fn authorize(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
         "use linked Bots",
     )?;
     Ok(bot.to_owned())
+}
+
+pub(crate) async fn list_linked_environment_bots(app: &AppHandle) -> Result<Vec<Value>, String> {
+    let Ok(svc) = ensure_service(app) else {
+        return Ok(Vec::new());
+    };
+    let store = svc.store().clone();
+    let self_env = store.environment_id().to_string();
+    let self_label = store.label();
+    let candidates: Vec<_> = store
+        .outgoing_names()
+        .into_iter()
+        .filter_map(|(id, label)| {
+            let link = store.get_outgoing(id)?;
+            eligible(&link).then_some((id, label, link.urls))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sender = LinkedSenderThread {
+        environment_id: self_env,
+        thread_id: "__automation_directory__".into(),
+        title: self_label,
+    };
+    let tasks = candidates.into_iter().map(|(env_id, label, urls)| {
+        let store = store.clone();
+        let sender = sender.clone();
+        async move {
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                post_persistent_peer_action(
+                    &store,
+                    env_id,
+                    &Action::Bot {
+                        request: Request::Directory,
+                    },
+                    Some(PeerAccessLevel::FullAccess),
+                    Some(&sender),
+                ),
+            )
+            .await;
+            match response {
+                Ok(Ok(val)) => {
+                    let bots = val["bots"].as_array().cloned().unwrap_or_default();
+                    json!({
+                        "environmentId": env_id,
+                        "label": label,
+                        "status": "reachable",
+                        "urls": urls,
+                        "bots": bots,
+                    })
+                }
+                Ok(Err(err)) => json!({
+                    "environmentId": env_id,
+                    "label": label,
+                    "status": "unreachable",
+                    "urls": urls,
+                    "error": err,
+                    "bots": [],
+                }),
+                Err(_) => json!({
+                    "environmentId": env_id,
+                    "label": label,
+                    "status": "unreachable",
+                    "urls": urls,
+                    "error": "Timed out querying remote Bot directory",
+                    "bots": [],
+                }),
+            }
+        }
+    });
+    Ok(futures::future::join_all(tasks).await)
 }
 
 pub(super) fn available(app: &AppHandle, thread: &Conversation) -> Vec<Value> {
@@ -335,7 +408,7 @@ pub(crate) async fn receive(
     request: Request,
 ) -> Result<Value, String> {
     let sender = link.sender_thread.as_ref().ok_or("Missing sender")?;
-    if link.effective_access != PeerAccessLevel::FullAccess
+    if !link.effective_access.can_write()
         || link.link_access != PeerAccessLevel::FullAccess
         || link.repeatable_task.is_some()
         || link.anchor_thread_id.is_some()
@@ -358,12 +431,53 @@ pub(crate) async fn receive(
     let store = &bots.store;
     let operation = match &request {
         Request::Directory => {
-            let entries: Vec<_> = store
-                .list_bots()
-                .into_iter()
-                .filter(|bot| bot.home_conversation_id.is_some())
-                .map(|bot| json!({"id":bot.id, "name":bot.name, "paused":bot.paused}))
-                .collect();
+            let entries: Vec<_> = if let Ok(snap) = store.snapshot() {
+                snap.bots
+                    .into_iter()
+                    .filter(|s| s.bot.home_conversation_id.is_some())
+                    .map(|s| {
+                        let mut row = json!({
+                            "id": s.bot.id,
+                            "slug": s.bot.slug,
+                            "name": s.bot.name,
+                            "paused": s.bot.paused,
+                            "homeConversationId": s.bot.home_conversation_id,
+                        });
+                        if let Some(avatar) = portable_avatar(&s.bot.avatar) {
+                            row["avatar"] = json!(avatar);
+                        }
+                        if !s.bot.color.trim().is_empty() {
+                            row["color"] = json!(s.bot.color);
+                        }
+                        if let Some(summary) = s.soul_summary.filter(|t| !t.trim().is_empty()) {
+                            row["soulSummary"] = json!(summary);
+                        }
+                        row
+                    })
+                    .collect()
+            } else {
+                store
+                    .list_bots()
+                    .into_iter()
+                    .filter(|bot| bot.home_conversation_id.is_some())
+                    .map(|bot| {
+                        let mut row = json!({
+                            "id": bot.id,
+                            "slug": bot.slug,
+                            "name": bot.name,
+                            "paused": bot.paused,
+                            "homeConversationId": bot.home_conversation_id,
+                        });
+                        if let Some(avatar) = portable_avatar(&bot.avatar) {
+                            row["avatar"] = json!(avatar);
+                        }
+                        if !bot.color.trim().is_empty() {
+                            row["color"] = json!(bot.color);
+                        }
+                        row
+                    })
+                    .collect()
+            };
             return Ok(json!({"bots":entries}));
         }
         Request::Send { operation, .. } | Request::Status { operation } => operation,
@@ -513,7 +627,15 @@ async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String>
     {
         return Ok("detached");
     }
-    let thread = load_conversation(app, &item.thread)?;
+    let thread = match load_conversation(app, &item.thread) {
+        Ok(thread) => thread,
+        Err(err) => {
+            if classify_enqueue_error(&err) == Some("detached") {
+                return Ok("detached");
+            }
+            return Err(err);
+        }
+    };
     if thread.archived || thread.bot_id.as_deref() != Some(&item.bot) {
         return Ok("detached");
     }
@@ -534,7 +656,16 @@ async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String>
         let queue = app
             .try_state::<OrchestrationQueue>()
             .ok_or("Queue unavailable")?;
-        let job = queue.get(orchestration::BOT_EVENT_OWNER, &id)?;
+        let job = match queue.get(orchestration::BOT_EVENT_OWNER, &id) {
+            Ok(job) => job,
+            Err(err) => {
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("not found") || lower.contains("unknown") {
+                    return Ok("failed");
+                }
+                return Err(err);
+            }
+        };
         if job.thread_id != item.thread {
             return Ok("detached");
         }
@@ -640,17 +771,43 @@ async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String>
     } else {
         String::new()
     };
-    let message = format_remote_reply_message(
+    let peer_name = result["botName"].as_str();
+    let peer_bot_id = result["botId"].as_str();
+    let raw_message = format_remote_reply_message(
         phase,
         &item.environment,
         &item.operation,
-        result["botName"].as_str(),
-        result["botId"].as_str(),
+        peer_name,
+        peer_bot_id,
         &context,
         &text,
     );
-    orchestration::enqueue_peer_bot_message(app, Some(&item.bot), &item.thread, &message, &id)
-        .await?;
+    let message = if raw_message.len() <= REMOTE_REPLY_MAX_BYTES {
+        raw_message
+    } else {
+        let overflow_path =
+            save_overflow_reply_to_bot_inbox(app, &item.bot, &item.operation, raw_detail);
+        format_bounded_remote_reply_message(
+            phase,
+            &item.environment,
+            &item.operation,
+            peer_name,
+            peer_bot_id,
+            &context,
+            &text,
+            overflow_path.as_deref(),
+            REMOTE_REPLY_MAX_BYTES,
+        )
+    };
+    if let Err(err) =
+        orchestration::enqueue_peer_bot_message(app, Some(&item.bot), &item.thread, &message, &id)
+            .await
+    {
+        if let Some(terminal) = classify_enqueue_error(&err) {
+            return Ok(terminal);
+        }
+        return Err(err);
+    }
     Ok(match phase {
         "needs_input" => "accepted",
         "failed" => "failed_queued",
@@ -691,6 +848,204 @@ fn sanitize_peer_id(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// Mirrors `OrchestrationQueue::validate_peer_submission`'s 96 KiB per-message byte ceiling
+/// (preserving workbench envelopes that include up to 32 KiB original context plus the reply)
+/// while guaranteeing oversized remote replies never trigger permanent enqueue rejections and
+/// 15-second infinite polling loops.
+const REMOTE_REPLY_MAX_BYTES: usize = crate::chat::orchestration_queue::PEER_SUBMISSION_MAX_BYTES;
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+fn save_overflow_reply_in_home(
+    home_dir: &std::path::Path,
+    bot_id: &str,
+    operation: &str,
+    raw_detail: &str,
+) -> Option<String> {
+    super::store::verify_home_ownership(home_dir, bot_id).ok()?;
+    let inbox_dir = home_dir.join("inbox");
+    std::fs::create_dir_all(&inbox_dir).ok()?;
+    let op_slug: String = operation
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(16)
+        .collect();
+    let fallback_slug;
+    let suffix = if op_slug.is_empty() {
+        fallback_slug = Uuid::new_v4().simple().to_string()[..12].to_string();
+        fallback_slug.as_str()
+    } else {
+        op_slug.as_str()
+    };
+    let path = inbox_dir.join(format!("remote-reply-{suffix}.md"));
+    let tmp = inbox_dir.join(format!(".remote-reply-{suffix}.{}.tmp", Uuid::new_v4()));
+    std::fs::write(&tmp, raw_detail.as_bytes()).ok()?;
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&path, raw_detail.as_bytes()).ok()?;
+    }
+    Some(path.to_string_lossy().into_owned())
+}
+
+fn save_overflow_reply_to_bot_inbox(
+    app: &AppHandle,
+    bot_id: &str,
+    operation: &str,
+    raw_detail: &str,
+) -> Option<String> {
+    let bots = super::try_service(app)?;
+    let bot = bots.store.get_bot(bot_id).ok()?;
+    let home_dir = bots.store.bot_home_dir(&bot);
+    save_overflow_reply_in_home(&home_dir, &bot.id, operation, raw_detail)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_bounded_remote_reply_message(
+    phase: &str,
+    environment: &str,
+    operation: &str,
+    peer_name: Option<&str>,
+    peer_bot_id: Option<&str>,
+    context: &str,
+    text: &str,
+    overflow_path: Option<&str>,
+    max_bytes: usize,
+) -> String {
+    let full = format_remote_reply_message(
+        phase,
+        environment,
+        operation,
+        peer_name,
+        peer_bot_id,
+        context,
+        text,
+    );
+    if full.len() <= max_bytes {
+        return full;
+    }
+    let note = match overflow_path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(path) => format!(
+            "\n\n…（远端回复超出 96 KiB 队列上限，已安全截断；完整原文已保存至 `{path}`，可按需使用 read 工具查看）"
+        ),
+        None => "\n\n…（远端回复超出 96 KiB 队列上限，已安全截断；完整原文已保存在协作回执记录中）"
+            .to_string(),
+    };
+    let mut bounded_context = context.to_string();
+    let empty_envelope = format_remote_reply_message(
+        phase,
+        environment,
+        operation,
+        peer_name,
+        peer_bot_id,
+        &bounded_context,
+        &note,
+    );
+    if empty_envelope.len() > max_bytes {
+        let no_ctx_envelope = format_remote_reply_message(
+            phase,
+            environment,
+            operation,
+            peer_name,
+            peer_bot_id,
+            "",
+            &note,
+        );
+        let ctx_budget = max_bytes
+            .saturating_sub(no_ctx_envelope.len())
+            .saturating_sub(256);
+        if ctx_budget > 16 {
+            let trimmed = truncate_utf8_bytes(&bounded_context, ctx_budget.saturating_sub(8));
+            bounded_context = format!("{trimmed}\n…\n");
+        } else {
+            bounded_context.clear();
+        }
+    }
+    let envelope_with_note = format_remote_reply_message(
+        phase,
+        environment,
+        operation,
+        peer_name,
+        peer_bot_id,
+        &bounded_context,
+        &note,
+    );
+    if envelope_with_note.len() <= max_bytes {
+        let text_budget = max_bytes - envelope_with_note.len();
+        let trimmed_text = truncate_utf8_bytes(text, text_budget).trim_end();
+        let body = format!("{trimmed_text}{note}");
+        return format_remote_reply_message(
+            phase,
+            environment,
+            operation,
+            peer_name,
+            peer_bot_id,
+            &bounded_context,
+            &body,
+        );
+    }
+    // Extreme fallback: even the note did not fit (e.g. tiny custom test limit or huge path).
+    let minimal_note = "\n…(truncated)";
+    let minimal_envelope = format_remote_reply_message(
+        phase,
+        environment,
+        operation,
+        peer_name,
+        peer_bot_id,
+        "",
+        minimal_note,
+    );
+    if minimal_envelope.len() <= max_bytes {
+        let text_budget = max_bytes - minimal_envelope.len();
+        let trimmed_text = truncate_utf8_bytes(text, text_budget).trim_end();
+        let body = format!("{trimmed_text}{minimal_note}");
+        return format_remote_reply_message(
+            phase,
+            environment,
+            operation,
+            peer_name,
+            peer_bot_id,
+            "",
+            &body,
+        );
+    }
+    truncate_utf8_bytes(&minimal_envelope, max_bytes).to_string()
+}
+
+/// Classifies local enqueue failures so unrecoverable errors converge immediately to a
+/// terminal receipt phase instead of retrying every 15 seconds forever.
+fn classify_enqueue_error(err: &str) -> Option<&'static str> {
+    let lower = err.to_ascii_lowercase();
+    if err.contains("已归档")
+        || err.contains("找不到")
+        || lower.contains("archived")
+        || lower.contains("no longer belongs to this bot")
+        || lower.contains("no longer available")
+        || lower.contains("read-only")
+        || lower.contains("not found")
+        || lower.contains("no such file")
+    {
+        return Some("detached");
+    }
+    if lower.contains("message text exceeds")
+        || lower.contains("automated messages cannot execute slash commands")
+        || lower.contains("message text is required")
+        || lower.contains("missing bot event grant")
+        || lower.contains("invalid bot event grant")
+    {
+        return Some("failed");
+    }
+    None
 }
 
 fn format_remote_reply_message(
@@ -1209,5 +1564,152 @@ mod tests {
         ));
         assert!(needs_input.contains("需要补充信息"));
         assert!(needs_input.contains("<peer_bot_reply>\n请确认目标分支\n</peer_bot_reply>"));
+    }
+
+    #[test]
+    fn bounded_remote_reply_keeps_small_messages_verbatim_and_clamps_oversized_utf8() {
+        let small = format_bounded_remote_reply_message(
+            "completed",
+            "env-1",
+            "op1234",
+            Some("助手"),
+            Some("bot_1"),
+            "",
+            "短回复",
+            None,
+            REMOTE_REPLY_MAX_BYTES,
+        );
+        assert_eq!(
+            small,
+            format_remote_reply_message(
+                "completed",
+                "env-1",
+                "op1234",
+                Some("助手"),
+                Some("bot_1"),
+                "",
+                "短回复",
+            )
+        );
+
+        // A 24 KiB workbench envelope (original context > 16 KiB ordinary queue limit) must pass
+        // through untruncated under the 96 KiB peer submission ceiling.
+        let workbench_context = format!(
+            "用户转交原文（仅供理解答复，请勿再次委派）：\n\n> {}\n\n",
+            "跨机引用".repeat(1700)
+        );
+        let workbench_msg = format_bounded_remote_reply_message(
+            "completed",
+            "env-1",
+            "op_wb",
+            Some("Overnight"),
+            Some("bot_worker"),
+            &workbench_context,
+            "Host result ok",
+            None,
+            REMOTE_REPLY_MAX_BYTES,
+        );
+        assert!(workbench_msg.len() > 16 * 1024);
+        assert!(workbench_msg.len() <= REMOTE_REPLY_MAX_BYTES);
+        assert!(workbench_msg.contains(&workbench_context));
+        assert!(!workbench_msg.contains("已安全截断"));
+
+        // >110 KiB multi-byte Chinese payload well beyond OrchestrationQueue's 96 KiB peer limit.
+        let huge_cjk = "测试远端长回复内容。".repeat(4_000);
+        assert!(huge_cjk.len() > REMOTE_REPLY_MAX_BYTES);
+        let bounded = format_bounded_remote_reply_message(
+            "completed",
+            "5dd3652c-3870-46c7-8000-c3ed6a33bd99",
+            "deadbeef00112233",
+            Some("远端研发"),
+            Some("bot_remote"),
+            "",
+            &huge_cjk,
+            Some("/tmp/bots/local/inbox/remote-reply-deadbeef00112233.md"),
+            REMOTE_REPLY_MAX_BYTES,
+        );
+        assert!(
+            bounded.len() <= REMOTE_REPLY_MAX_BYTES,
+            "expected <= {} bytes, got {}",
+            REMOTE_REPLY_MAX_BYTES,
+            bounded.len()
+        );
+        assert!(bounded.starts_with(
+            "[跨设备 Bot 协作回执 · completed · 来自「远端研发」(id: `bot_remote`) · "
+        ));
+        assert!(bounded.ends_with("</peer_bot_reply>"));
+        assert!(bounded.contains("/tmp/bots/local/inbox/remote-reply-deadbeef00112233.md"));
+        assert!(bounded.contains("已安全截断"));
+
+        // Huge context (>96 KiB) + huge body must still respect the exact ceiling.
+        let huge_context = "原始背景信息\n".repeat(5_500);
+        assert!(huge_context.len() > REMOTE_REPLY_MAX_BYTES);
+        let bounded_with_ctx = format_bounded_remote_reply_message(
+            "failed",
+            "env-1",
+            "op999",
+            None,
+            None,
+            &huge_context,
+            &huge_cjk,
+            None,
+            REMOTE_REPLY_MAX_BYTES,
+        );
+        assert!(bounded_with_ctx.len() <= REMOTE_REPLY_MAX_BYTES);
+        assert!(bounded_with_ctx.starts_with("[跨设备 Bot 协作回执 · failed ·"));
+        assert!(bounded_with_ctx.ends_with("</peer_bot_reply>"));
+    }
+
+    #[test]
+    fn classify_enqueue_error_converges_unrecoverable_and_retries_transient() {
+        assert_eq!(
+            classify_enqueue_error("目标会话已归档，无法投递"),
+            Some("detached")
+        );
+        assert_eq!(
+            classify_enqueue_error("The destination thread no longer belongs to this bot"),
+            Some("detached")
+        );
+        assert_eq!(
+            classify_enqueue_error("Conversation not found"),
+            Some("detached")
+        );
+        assert_eq!(
+            classify_enqueue_error("Message text exceeds 16384 bytes"),
+            Some("failed")
+        );
+        assert_eq!(
+            classify_enqueue_error(
+                "Automated messages cannot execute slash commands or approve plans"
+            ),
+            Some("failed")
+        );
+        // Transient errors remain retryable.
+        assert_eq!(classify_enqueue_error("协作队列不可用"), None);
+        assert_eq!(classify_enqueue_error("Bot 小助手 is paused"), None);
+        assert_eq!(classify_enqueue_error("Too many queued messages"), None);
+    }
+
+    #[test]
+    fn overflow_reply_file_verifies_home_ownership_and_avoids_empty_slug_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("bot-home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Mismatched `bot.json` ownership marker must refuse to write.
+        std::fs::write(
+            home.join("bot.json"),
+            r#"{"id":"other_bot","slug":"other"}"#,
+        )
+        .unwrap();
+        assert!(save_overflow_reply_in_home(&home, "bot_1", "op1", "body").is_none());
+
+        // Matching ownership marker allows writing and generates unique filenames for empty slugs.
+        std::fs::write(home.join("bot.json"), r#"{"id":"bot_1","slug":"helper"}"#).unwrap();
+        let first = save_overflow_reply_in_home(&home, "bot_1", "!!!", "first body").unwrap();
+        let second = save_overflow_reply_in_home(&home, "bot_1", "---", "second body").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "first body");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "second body");
     }
 }

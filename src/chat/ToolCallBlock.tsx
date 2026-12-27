@@ -35,6 +35,8 @@ import { ToolBrandIcon } from '../components/ToolBrandIcon'
 import { api } from '../api/tauri'
 import { notifyError } from '../components/appNoticeStore'
 import { HistoricalToolResult } from './HistoricalToolResult'
+import { CodeExecBlock } from './CodeExecBlock'
+import { codeExecDescription, isCodeExecToolCall } from './codeExecView'
 import {
   compactTaskId,
   parseAntigravityCommandOutput,
@@ -220,6 +222,7 @@ function toolGlyph(toolCall: ToolCallRecord): ResolvedToolGlyph | undefined {
     case 'monitor':
       return { Icon: ToolMonitorIcon }
     case 'eval':
+    case 'code_exec':
       return { Icon: ToolCodeEvalIcon }
     case 'grep':
     case 'search_files':
@@ -1396,7 +1399,7 @@ function getToolName(t: I18n, toolCall: ToolCallRecord): string {
   if (raw === 'code_search') return 'Code search'
   if (raw === 'tool_search') return 'Tool search'
   if (raw === 'batch') return 'Batch'
-  if (raw === 'eval') return 'Run code'
+  if (raw === 'eval' || raw === 'code_exec') return 'Run code'
   if (raw === 'lsp') return 'LSP'
   if (raw === 'view_file_outline') return 'File outline'
   if (raw === 'view_code_item') return 'View symbol'
@@ -1761,6 +1764,8 @@ function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
       }
       case 'eval':
         return compactText(firstString(args?.description, args?.language, args?.code), 140)
+      case 'code_exec':
+        return compactText(codeExecDescription(toolCall), 140)
       case 'advisor':
         return compactText(firstString(args?.question), 140)
       case 'schedule_create':
@@ -2693,6 +2698,17 @@ function ToolCallBlockComponent(props: ToolCallBlockProps) {
   }
   if (isAutomationRunRecord(props.toolCall)) {
     return <AutomationRunBlock {...props} />
+  }
+  if (isCodeExecToolCall(props.toolCall)) {
+    const hits = knowledgeSearchHits(props.toolCall)
+    const web = webSearchCardView(props.toolCall)
+    const sources = (web?.citations.length || hits?.length) ? (
+      <>
+        {web?.citations.length ? <WebSources citations={web.citations} /> : null}
+        {hits?.length ? <KnowledgeHits hits={hits} /> : null}
+      </>
+    ) : null
+    return <CodeExecBlock toolCall={props.toolCall} defaultOpen={props.defaultOpen} sources={sources} />
   }
   return <DefaultToolCallBlock {...props} />
 }

@@ -180,6 +180,7 @@ mod tests {
             vault_environment: &[],
             vault_redactions: None,
             interactive_host: false,
+            allow_secret_env: true,
             tool_call_id: "call",
         }
     }
@@ -2032,7 +2033,7 @@ mod tests {
         for mode in ["plan", "scout", "seance", "chat"] {
             for action in ["list", "upsert", "delete"] {
                 let legacy = format!("automation_{action}");
-                for name in ["write", "automation", legacy.as_str()] {
+                for name in ["tool_call", "write", "automation", legacy.as_str()] {
                     let mut tools = on_demand_tools();
                     tools[2].restrict_to_read_only_calls(mode);
                     let mut plan = crate::chat::types::AgentPlanState::default();
@@ -2044,7 +2045,9 @@ mod tests {
                     let mut settings = Settings::default();
                     settings.chat_tools.approval_policy = "auto".into();
                     let args = serde_json::json!({"action":action,"id":"example"});
-                    let input = if name == "write" {
+                    let input = if name == "tool_call" {
+                        serde_json::json!({"name":"automation","arguments":args})
+                    } else if name == "write" {
                         serde_json::json!({"path":"tool://automation","content":args.to_string()})
                     } else {
                         args

@@ -58,4 +58,37 @@ describe('node workbench', () => {
     fireEvent.click(screen.getByRole('button', { name: '测试当前节点' }))
     await waitFor(() => expect(onTest).toHaveBeenCalledWith({ text: '商品', json: { price: 12 } }))
   })
+  it('previews structured JSON outputSchema fields from an upstream Bot node even before any run exists', () => {
+    const bot1 = createFlowNode('action.bot', {
+      label: '巡检员',
+      bot: {
+        botId: 'bot_patrol',
+        environmentId: '11111111-2222-3333-4444-555555555555',
+        environmentLabel: 'Mac Studio',
+        mode: 'inline',
+        prompt: '巡检仓库',
+        silenceOnNoUpdate: true,
+        outputFormat: 'json',
+        outputSchema: JSON.stringify({ summary: '', riskLevel: 'low' }),
+      },
+    }, { x: 0, y: 0 })
+    const bot2 = createFlowNode('action.bot', {
+      label: '执行员',
+      bot: { botId: 'bot_exec', mode: 'inline', prompt: '跟进：' },
+    }, { x: 240, y: 0 })
+    const relayGraph = {
+      ...createBlankAutomation(),
+      nodes: [source, bot1, bot2],
+      edges: [connectNodes(source.id, bot1.id), connectNodes(bot1.id, bot2.id)],
+    }
+    const onChange = vi.fn()
+    render(
+      <WorkflowWorkbench graph={relayGraph} node={bot2} run={null} running={false} issues={[]} onTest={vi.fn()} onChange={onChange}>
+        <div />
+      </WorkflowWorkbench>,
+    )
+    fireEvent.click(screen.getByText(/巡检员/))
+    fireEvent.click(screen.getByText('/json/riskLevel'))
+    expect(onChange.mock.calls[0][0].data.bot.prompt).toBe(`跟进：{{nodes.${bot1.id}#/json/riskLevel}}`)
+  })
 })

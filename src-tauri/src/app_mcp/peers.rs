@@ -171,6 +171,39 @@ impl Connection {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum AutomationBotOp {
+    Start {
+        request_id: String,
+        automation_id: String,
+        automation_name: String,
+        run_id: String,
+        node_id: String,
+        bot_id: String,
+        mode: String,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<String>,
+        #[serde(default)]
+        new_topic: bool,
+        #[serde(default)]
+        silence_on_no_update: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_format: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_schema: Option<String>,
+    },
+    Poll {
+        job_id: String,
+        #[serde(default)]
+        wait_ms: u64,
+    },
+    Cancel {
+        job_id: String,
+    },
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum Action {
@@ -187,6 +220,9 @@ pub(crate) enum Action {
     Ping,
     Bot {
         request: crate::bots::remote::Request,
+    },
+    AutomationBot {
+        request: AutomationBotOp,
     },
     Catalog {
         name: String,
@@ -449,6 +485,9 @@ fn is_read_only_persistent_action(action: &Action) -> bool {
                 request: crate::bots::remote::Request::Directory
                     | crate::bots::remote::Request::Status { .. }
             }
+            | Action::AutomationBot {
+                request: AutomationBotOp::Poll { .. }
+            }
     )
 }
 
@@ -480,6 +519,8 @@ pub(crate) async fn post_persistent_peer_action(
         let client = peer_http_client(&resolved.url);
         let timeout = if matches!(action, Action::Wait { .. } | Action::Catalog { .. }) {
             Duration::from_secs(65)
+        } else if matches!(action, Action::AutomationBot { .. }) {
+            Duration::from_secs(35)
         } else {
             probe_timeout_for_url(&resolved.url).max(Duration::from_secs(15))
         };
@@ -1388,27 +1429,20 @@ pub(crate) async fn kivio_peer_settings(
                         let kl_endpoint_url = (kl.enabled && kl.linked)
                             .then(|| kl.endpoint.as_ref().map(|ep| ep.http_base_url.clone()))
                             .flatten();
-                        if kl.tunnel_connected {
-                            if let Some(ref url) = kl_endpoint_url {
-                                push_valid(&mut resolved_urls, url);
-                            }
-                        }
                         let descriptor = gw
                             .kivio_link()
                             .descriptor_service()
                             .descriptor(gw.bound_addr())
                             .await;
+                        // Direct routes first (HTTPS direct -> Tailscale/CGNAT direct), then
+                        // Kivio Link tunnel fallback URL so hosts prefer low-latency direct peering
+                        // and seamlessly fall back to the tunnel when off-network.
                         for ep in &descriptor.direct_endpoints {
                             if ep.tls_fingerprint.is_some() {
                                 continue;
                             }
                             if ep.http_base_url.starts_with("https://") {
                                 push_valid(&mut resolved_urls, &ep.http_base_url);
-                            }
-                        }
-                        if !kl.tunnel_connected {
-                            if let Some(ref url) = kl_endpoint_url {
-                                push_valid(&mut resolved_urls, url);
                             }
                         }
                         for ep in &descriptor.direct_endpoints {
@@ -1418,6 +1452,9 @@ pub(crate) async fn kivio_peer_settings(
                             if !ep.http_base_url.starts_with("https://") {
                                 push_valid(&mut resolved_urls, &ep.http_base_url);
                             }
+                        }
+                        if let Some(ref url) = kl_endpoint_url {
+                            push_valid(&mut resolved_urls, url);
                         }
                         let snap = gw.snapshot(chrono::Utc::now());
                         if snap.running {

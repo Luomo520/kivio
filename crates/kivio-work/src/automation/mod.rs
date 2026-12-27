@@ -23,8 +23,9 @@ pub use runner::{cancel_all as cancel_all_runs, wait_all_finished as wait_runs_f
 pub use schedule::spawn as spawn_scheduler;
 pub use state::AutomationRunState;
 pub use types::{
-    upsert_schema_hint, AgentNodeRequest, Automation, AutomationMeta, AutomationRunEvent,
-    BotNodeRequest, NodeOutput, RunOrigin, SCHEMA_VERSION,
+    augment_bot_inline_prompt, extract_json_value_from_text, finalize_bot_inline_output,
+    is_json_schema_object, upsert_schema_hint, AgentNodeRequest, Automation, AutomationBotRef,
+    AutomationMeta, AutomationRunEvent, BotNodeRequest, NodeOutput, RunOrigin, SCHEMA_VERSION,
 };
 pub use workspace::parse_bot_conversation_id;
 

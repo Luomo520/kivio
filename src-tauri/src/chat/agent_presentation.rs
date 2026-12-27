@@ -157,29 +157,220 @@ pub(crate) fn project_block(block: &ContentBlock) -> ChatMessageSegment {
     }
 }
 
+fn valid_on_demand_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn on_demand_write_target(call: &AgentToolCall) -> Option<String> {
-    if call.source != "native" || call.name != "write" {
+    if call.source != "native" {
         return None;
     }
-    let valid_tool_name = |name: &str| {
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    };
+    if call.name == crate::mcp::types::TOOL_CALL_NAME {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&call.arguments) {
+            return parsed
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(|s| s.strip_prefix("tool://").unwrap_or(s))
+                .filter(|name| valid_on_demand_tool_name(name))
+                .map(str::to_owned);
+        }
+        // Partial JSON while streaming `{"name":"<tool>","arguments":...`:
+        // require the closing quote so half-streamed tool names never flash.
+        let (_, after_key) = call.arguments.split_once("\"name\"")?;
+        let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
+        let after_open = after_colon.strip_prefix('"')?;
+        let (raw_name, _) = after_open.split_once('"')?;
+        let clean = raw_name
+            .trim()
+            .strip_prefix("tool://")
+            .unwrap_or(raw_name.trim());
+        return valid_on_demand_tool_name(clean).then(|| clean.to_owned());
+    }
+    if call.name != "write" {
+        return None;
+    }
     if let Ok(parsed) = serde_json::from_str::<Value>(&call.arguments) {
         return parsed
             .get("path")
             .and_then(Value::as_str)
             .and_then(|path| path.trim().strip_prefix("tool://"))
-            .filter(|name| valid_tool_name(name))
+            .filter(|name| valid_on_demand_tool_name(name))
             .map(str::to_owned);
     }
     // Partial JSON while streaming `{"path":"tool://<name>","content":"...`:
     // require the closing quote so half-streamed tool names never flash.
     let (_, after_prefix) = call.arguments.split_once("\"tool://")?;
     let (name, _) = after_prefix.split_once('"')?;
-    valid_tool_name(name).then(|| name.to_owned())
+    valid_on_demand_tool_name(name).then(|| name.to_owned())
+}
+
+fn unwrap_on_demand_draft_arguments(call: &AgentToolCall) -> Option<String> {
+    let value = serde_json::from_str::<Value>(&call.arguments).ok()?;
+    if call.name == crate::mcp::types::TOOL_CALL_NAME {
+        if let Some(args) = value.get("arguments") {
+            if args.is_object() {
+                return Some(args.to_string());
+            }
+            if let Some(raw) = args.as_str() {
+                if serde_json::from_str::<Value>(raw).is_ok_and(|v| v.is_object()) {
+                    return Some(raw.to_owned());
+                }
+            }
+        }
+        return None;
+    }
+    value
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|content| serde_json::from_str::<Value>(content).is_ok_and(|v| v.is_object()))
+        .map(str::to_owned)
+}
+
+/// Stream-parse a top-level string field (e.g. `description`) from a complete or
+/// partially streamed JSON object without matching nested keys inside other strings.
+fn extract_streaming_json_string_field(raw: &str, target_key: &str) -> Option<String> {
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+        return parsed
+            .get(target_key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    let mut chars = raw.chars().peekable();
+    let skip_ws = |it: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+        while it.peek().is_some_and(|c| c.is_whitespace()) {
+            it.next();
+        }
+    };
+    let read_string = |it: &mut std::iter::Peekable<std::str::Chars<'_>>,
+                       allow_unterminated: bool|
+     -> Option<String> {
+        if it.next() != Some('"') {
+            return None;
+        }
+        let mut out = String::new();
+        while let Some(ch) = it.next() {
+            match ch {
+                '"' => return Some(out),
+                '\\' => {
+                    let Some(esc) = it.next() else {
+                        return allow_unterminated.then_some(out);
+                    };
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'n' | 'r' | 't' => out.push(' '),
+                        'b' | 'f' => {}
+                        'u' => {
+                            let mut hex = String::with_capacity(4);
+                            for _ in 0..4 {
+                                match it.next() {
+                                    Some(h) if h.is_ascii_hexdigit() => hex.push(h),
+                                    _ => return allow_unterminated.then_some(out),
+                                }
+                            }
+                            if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                                if let Some(decoded) = char::from_u32(code) {
+                                    out.push(decoded);
+                                }
+                            }
+                        }
+                        other => out.push(other),
+                    }
+                }
+                c if c.is_control() => out.push(' '),
+                c => out.push(c),
+            }
+        }
+        allow_unterminated.then_some(out)
+    };
+    let skip_value = |it: &mut std::iter::Peekable<std::str::Chars<'_>>| -> bool {
+        skip_ws(it);
+        match it.peek().copied() {
+            Some('"') => read_string(it, false).is_some(),
+            Some('{') | Some('[') => {
+                let mut depth = 0usize;
+                let mut in_str = false;
+                let mut escaped = false;
+                for ch in it.by_ref() {
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            in_str = false;
+                        }
+                        continue;
+                    }
+                    match ch {
+                        '"' => in_str = true,
+                        '{' | '[' => depth += 1,
+                        '}' | ']' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            }
+            Some(_) => {
+                while let Some(&ch) = it.peek() {
+                    if matches!(ch, ',' | '}' | ']') {
+                        return true;
+                    }
+                    it.next();
+                }
+                false
+            }
+            None => false,
+        }
+    };
+
+    skip_ws(&mut chars);
+    if chars.next() != Some('{') {
+        return None;
+    }
+    loop {
+        skip_ws(&mut chars);
+        while chars.peek() == Some(&',') {
+            chars.next();
+            skip_ws(&mut chars);
+        }
+        if matches!(chars.peek(), None | Some('}')) {
+            return None;
+        }
+        let key = read_string(&mut chars, false)?;
+        skip_ws(&mut chars);
+        if chars.next() != Some(':') {
+            return None;
+        }
+        skip_ws(&mut chars);
+        if key == target_key {
+            let value = read_string(&mut chars, true)?;
+            let trimmed = value.trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if !skip_value(&mut chars) {
+            return None;
+        }
+    }
+}
+
+fn code_exec_draft_description(call: &AgentToolCall) -> Option<String> {
+    if call.source != "native" || call.name != crate::chat::code_exec::CODE_EXEC_NAME {
+        return None;
+    }
+    extract_streaming_json_string_field(&call.arguments, "description")
 }
 
 pub(crate) fn project_tool(call: &AgentToolCall, run_id: Option<&str>) -> ToolCallRecord {
@@ -225,26 +416,31 @@ pub(crate) fn project_tool(call: &AgentToolCall, run_id: Option<&str>) -> ToolCa
             "generating_arguments"
         };
         let draft_tool = on_demand_tool.as_deref().unwrap_or(&draft.model_name);
+        let code_exec_description = code_exec_draft_description(call);
         let chars = call.arguments.chars().count();
         if !draft.complete {
             record.arguments = tool_draft_arguments(draft_tool, phase, chars);
         } else if on_demand_tool.is_some() {
-            record.arguments = serde_json::from_str::<Value>(&call.arguments)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .filter(|content| {
-                    serde_json::from_str::<Value>(content).is_ok_and(|v| v.is_object())
-                })
+            record.arguments = unwrap_on_demand_draft_arguments(call)
                 .unwrap_or_else(|| tool_draft_arguments(draft_tool, phase, chars));
         }
-        record.result_preview =
-            (phase != "error").then(|| tool_draft_preview(draft_tool, phase, chars));
-        record.structured_content = Some(tool_draft_structured_content(draft_tool, phase, chars));
+        record.result_preview = (phase != "error").then(|| {
+            if let Some(desc) = code_exec_description.as_deref() {
+                if phase == "arguments_ready" {
+                    format!("{desc} — ready to run…")
+                } else {
+                    format!("{desc}…")
+                }
+            } else {
+                tool_draft_preview(draft_tool, phase, chars)
+            }
+        });
+        record.structured_content = Some(tool_draft_structured_content(
+            draft_tool,
+            phase,
+            chars,
+            code_exec_description.as_deref(),
+        ));
     }
     record
 }
@@ -432,26 +628,40 @@ fn tool_draft_arguments(name: &str, phase: &str, argument_chars: usize) -> Strin
     .to_string()
 }
 
-fn tool_draft_structured_content(name: &str, phase: &str, argument_chars: usize) -> Value {
-    serde_json::json!({
-        "toolDraft": {
-            "toolName": name,
-            "phase": phase,
-            "argumentChars": argument_chars,
+fn tool_draft_structured_content(
+    name: &str,
+    phase: &str,
+    argument_chars: usize,
+    description: Option<&str>,
+) -> Value {
+    let mut draft = serde_json::json!({
+        "toolName": name,
+        "phase": phase,
+        "argumentChars": argument_chars,
+    });
+    if let Some(desc) = description {
+        draft["description"] = Value::String(desc.to_owned());
+    }
+    let mut out = serde_json::json!({
+        "toolDraft": draft,
+    });
+    if name == crate::chat::code_exec::CODE_EXEC_NAME {
+        out["type"] = Value::String(crate::chat::code_exec::CODE_EXEC_NAME.to_owned());
+        if let Some(desc) = description {
+            out["description"] = Value::String(desc.to_owned());
         }
-    })
+    }
+    out
 }
 
 fn tool_draft_preview(name: &str, phase: &str, argument_chars: usize) -> String {
     if phase == "arguments_ready" {
         return "Arguments ready, waiting to run…".to_string();
     }
-    if name == "present_artifacts" {
-        return "Presenting files…".to_string();
-    }
     let prefix = match name {
         "write" => "Generating file content",
         "edit" => "Generating edit arguments",
+        "code_exec" => "Generating script",
         _ => "Generating tool arguments",
     };
     if argument_chars == 0 {
@@ -492,7 +702,7 @@ mod tests {
     use super::*;
     #[test]
     fn tool_draft_projection_preserves_progress_errors_and_completed_arguments() {
-        for name in ["write", "present_artifacts"] {
+        for name in ["write", "edit"] {
             let mut call = AgentToolCall {
                 id: "call".into(),
                 name: name.into(),
@@ -523,8 +733,8 @@ mod tests {
             if name == "write" {
                 assert!(preview.contains("Generating file content"));
             } else {
-                assert!(preview.contains("Presenting files"));
-                assert!(!preview.contains("characters received"));
+                assert!(preview.contains("Generating edit arguments"));
+                assert!(preview.contains("characters received"));
             }
             call.status = AgentToolStatus::Error;
             let failed = project_tool(&call, Some("run"));
@@ -597,6 +807,26 @@ mod tests {
         let ready = project_tool(&call, Some("run"));
         assert_eq!(ready.name, "delegate_task");
         assert_eq!(ready.arguments, r#"{"agent":"codex","task":"Check CI"}"#);
+
+        let mut meta_call = call.clone();
+        meta_call.name = "tool_call".into();
+        meta_call.arguments = r#"{"name":"html_render","arguments":{"title":"Chart""#.into();
+        meta_call.draft = Some(crate::chat::agent::content::ToolArgumentState {
+            model_name: "tool_call".into(),
+            complete: false,
+        });
+        let streaming_meta = project_tool(&meta_call, Some("run"));
+        assert_eq!(streaming_meta.name, "html_render");
+
+        meta_call.arguments =
+            r#"{"name":"html_render","arguments":{"title":"Chart","html":"<p>Hi</p>"}}"#.into();
+        meta_call.draft.as_mut().unwrap().complete = true;
+        let ready_meta = project_tool(&meta_call, Some("run"));
+        assert_eq!(ready_meta.name, "html_render");
+        assert_eq!(
+            serde_json::from_str::<Value>(&ready_meta.arguments).unwrap(),
+            serde_json::json!({"title":"Chart","html":"<p>Hi</p>"})
+        );
     }
 
     #[test]
@@ -733,5 +963,45 @@ mod tests {
         assert!(text.contains("Kivio task completion notification"));
         assert!(!text.contains("Full body line 1"));
         assert!(!text.contains("<delegated_task_result"));
+    }
+
+    #[test]
+    fn code_exec_streaming_draft_extracts_partial_and_complete_description() {
+        let mut call = AgentToolCall {
+            id: "ce_1".into(),
+            name: "code_exec".into(),
+            source: "native".into(),
+            server_id: None,
+            arguments: r#"{"description":"Audit all src/ mod"#.into(),
+            status: AgentToolStatus::Pending,
+            output: None,
+            output_limit: None,
+            error: None,
+            duration_ms: None,
+            started_at: None,
+            completed_at: None,
+            round: 1,
+            sensitive: false,
+            artifacts: Vec::new(),
+            structured_content: None,
+            draft: Some(crate::chat::agent::content::ToolArgumentState {
+                model_name: "code_exec".into(),
+                complete: false,
+            }),
+        };
+        let streaming = project_tool(&call, Some("run"));
+        let sc = streaming.structured_content.as_ref().unwrap();
+        assert_eq!(sc["type"], "code_exec");
+        assert_eq!(sc["description"], "Audit all src/ mod");
+        assert_eq!(sc["toolDraft"]["description"], "Audit all src/ mod");
+
+        // Nested "description" inside "code" must NOT shadow the real top-level "description".
+        call.arguments =
+            r#"{"code":"const obj = {\"description\":\"fake\"};","description":"Real title"#.into();
+        let nested = project_tool(&call, Some("run"));
+        assert_eq!(
+            nested.structured_content.as_ref().unwrap()["description"],
+            "Real title"
+        );
     }
 }

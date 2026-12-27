@@ -599,4 +599,124 @@ describe('peerLinkAutoSync', () => {
     await expect(nonForced).resolves.toMatchObject({ phase: 'idle' })
     await expect(forced).rejects.toThrow('No reachable non-loopback peer URL for primary local host yet')
   })
+
+  it('orders direct Tailscale/HTTPS routes ahead of Kivio Link tunnel relay URLs and syncs Remote-to-Remote mesh pairs', async () => {
+    expect(
+      selectValidPeerUrls(
+        [
+          'https://link.kivio-desktop.xyz/kivio-link/t/env-b/',
+          'https://mac-studio.tail123.ts.net:3773/',
+          'http://100.88.1.9:3773/',
+          'http://127.0.0.1:4773/',
+        ],
+        { preferNonLoopback: true, preferDirectOverRelay: true },
+      ),
+    ).toEqual([
+      'https://mac-studio.tail123.ts.net:3773',
+      'http://100.88.1.9:3773',
+      'https://link.kivio-desktop.xyz/kivio-link/t/env-b',
+      'http://127.0.0.1:4773',
+    ])
+
+    const envB = '00000000-0000-0000-0000-00000000000b'
+    const envC = '00000000-0000-0000-0000-00000000000c'
+    const rpcB = vi.fn(async (_cmd: string, args: { action: { action: string } }) => {
+      if (args.action.action === 'list') return { incoming: [], requests: [], outgoing: [] }
+      if (args.action.action === 'invite') {
+        return {
+          id: 'inv-b',
+          invitation: 'CODE-B',
+          label: 'Host-B',
+          urls: ['https://link.kivio-desktop.xyz/kivio-link/t/env-b', 'http://100.64.0.2:3773'],
+        }
+      }
+      return { link: {} }
+    })
+    const rpcC = vi.fn(async (_cmd: string, args: { action: { action: string } }) => {
+      if (args.action.action === 'list') return { incoming: [], requests: [], outgoing: [] }
+      if (args.action.action === 'invite') {
+        return {
+          id: 'inv-c',
+          invitation: 'CODE-C',
+          label: 'Host-C',
+          urls: ['https://link.kivio-desktop.xyz/kivio-link/t/env-c'],
+        }
+      }
+      return { link: {} }
+    })
+
+    const listeners = new Set<() => void>()
+    const makeSession = (id: string, label: string, url: string, invokeRpc: typeof rpcB): Partial<EnvironmentRpcSession> => ({
+      getSessionTier: () => 'owner_full_device',
+      prepared: {
+        environmentId: id,
+        label,
+        httpBaseUrl: url,
+        socketUrl: url.replace(/^http/, 'ws') + '/ws',
+        httpAuthorization: { kind: 'Dpop', accessToken: 'tok', expiresAtEpochMs: Date.now() + 60_000 },
+        target: { kind: 'Direct', environmentId: id, label, connectionId: id },
+      },
+      invokeRpc: invokeRpc as EnvironmentRpcSession['invokeRpc'],
+    })
+    const sessionB = makeSession(envB, 'Host-B', 'https://link.kivio-desktop.xyz/kivio-link/t/env-b', rpcB)
+    const sessionC = makeSession(envC, 'Host-C', 'https://link.kivio-desktop.xyz/kivio-link/t/env-c', rpcC)
+
+    const meshRegistry = {
+      getSnapshot: () => ({
+        defaultEnvironmentId: envB,
+        primaryLocalEnvironmentId: null,
+        entries: [
+          { target: { kind: 'Direct', environmentId: envB, label: 'Host-B', connectionId: envB }, profile: null, enabled: true },
+          { target: { kind: 'Direct', environmentId: envC, label: 'Host-C', connectionId: envC }, profile: null, enabled: true },
+        ],
+        states: {
+          [envB]: { desired: true, network: 'online', phase: 'connected', stage: null, attempt: 1, generation: 1, lastFailure: null, retryAt: null, activeRouteId: 'r1', refusedRouteIds: [] },
+          [envC]: { desired: true, network: 'online', phase: 'connected', stage: null, attempt: 1, generation: 1, lastFailure: null, retryAt: null, activeRouteId: 'r2', refusedRouteIds: [] },
+        },
+        cloudUser: null,
+        cloudRelayUrl: '',
+        cloudEnvironments: [],
+        weights: {},
+        resources: {},
+        serverConfigs: {},
+        autoBalanceDrafts: false,
+      }),
+      subscribe: (l: () => void) => {
+        listeners.add(l)
+        return () => { listeners.delete(l) }
+      },
+      isEmbeddedPrimaryLocal: () => false,
+      getSupervisor: (id: string) =>
+        id === envB ? { getSession: () => sessionB } : id === envC ? { getSession: () => sessionC } : undefined,
+    } as unknown as EnvironmentRegistry
+
+    const stop = startPeerLinkAutoSync(meshRegistry, { isDesktopRuntime: () => false })
+    await vi.waitFor(() => {
+      expect(rpcC).toHaveBeenCalledWith(
+        'kivio_peer_settings',
+        {
+          action: expect.objectContaining({
+            action: 'link',
+            // Direct Tailscale URL preferred ahead of Kivio Link tunnel fallback!
+            url: 'http://100.64.0.2:3773',
+            alternate_urls: ['https://link.kivio-desktop.xyz/kivio-link/t/env-b'],
+            expected_environment_id: envB,
+          }),
+        },
+        expect.anything(),
+      )
+      expect(rpcB).toHaveBeenCalledWith(
+        'kivio_peer_settings',
+        {
+          action: expect.objectContaining({
+            action: 'link',
+            url: 'https://link.kivio-desktop.xyz/kivio-link/t/env-c',
+            expected_environment_id: envC,
+          }),
+        },
+        expect.anything(),
+      )
+    })
+    stop()
+  })
 })

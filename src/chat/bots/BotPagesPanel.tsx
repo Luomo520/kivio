@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ExternalLink, LayoutDashboard, RefreshCw, Sparkles, Trash2 } from 'lucide-react'
+import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
 import { api, isTauriRuntime } from '../../api/tauri'
 import { isRemoteWebSession } from '../../api/remoteBridge'
 import type { BotPagePreview, BotPageSummary } from '../../api/botContracts'
@@ -40,6 +41,10 @@ export function BotPagesPanel({
   onSendPrompt?: (prompt: string) => void
 }) {
   const zh = lang === 'zh'
+  const remoteWeb = isRemoteWebSession()
+  const env = useSyncExternalStore(subscribeEnvironmentView, environmentView, environmentView)
+  const canOpenLocalBrowser = env.primaryLocal && !remoteWeb
+  const canOpenInBrowser = canOpenLocalBrowser || remoteWeb
   const [pageList, setPageList] = useState({ botId, pages: EMPTY_PAGES })
   const pages = pageList.botId === botId ? pageList.pages : EMPTY_PAGES
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null)
@@ -190,10 +195,11 @@ export function BotPagesPanel({
 
   const handleOpenInBrowser = async (themeCss: string) => {
     if (!selectedPage || !preview) return
-    if (isRemoteWebSession()) {
+    if (remoteWeb) {
       window.open(preview.url, '_blank', 'noopener,noreferrer')
       return
     }
+    if (!canOpenLocalBrowser) return
     try {
       await api.botsOpenPageInBrowser(botId, selectedPage.slug, themeCss)
     } catch (err) {
@@ -226,7 +232,7 @@ export function BotPagesPanel({
           >
             <RefreshCw size={12.5} className={loadingList || loadingPreview ? 'animate-spin' : ''} />
           </IconButton>
-          {selectedPage && preview && (
+          {selectedPage && preview && canOpenInBrowser && (
             <IconButton
               size="sm"
               variant="ghost"
@@ -344,7 +350,7 @@ export function BotPagesPanel({
                 title={preview?.title ?? selectedPage?.title}
                 initialHeight={preview?.height ?? selectedPage?.height ?? 360}
                 onSendPrompt={onSendPrompt}
-                onOpenInBrowser={(themeCss) => void handleOpenInBrowser(themeCss)}
+                onOpenInBrowser={canOpenInBrowser ? (themeCss) => void handleOpenInBrowser(themeCss) : undefined}
                 fallback={
                   <div className="py-6 text-center text-[12px] text-[var(--text-muted)]">
                     {loadingPreview

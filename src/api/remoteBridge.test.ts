@@ -678,6 +678,7 @@ describe('Remote Web Tauri bridge', () => {
       'dock_fs_page',
       'dock_fs_list',
       'automation_list',
+      'automation_peer_bots',
       'automation_get',
       'automation_validate',
       'automation_runs_list',

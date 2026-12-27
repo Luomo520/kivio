@@ -162,6 +162,9 @@ pub async fn chat_subagent_send(
             session_id: Some(session_id.clone()),
             background: true,
             runtime: None,
+            project_id: None,
+            worktree: false,
+            item_number: None,
         },
         progress: None,
     };

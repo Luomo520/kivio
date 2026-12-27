@@ -13,9 +13,8 @@ use uuid::Uuid;
 
 use super::templates::find_template;
 use super::types::{
-    Bot, BotAvatar, BotConnectorSlot, BotCreateInput, BotExclusiveSkill, BotHomeDocument,
-    BotPageSummary, BotRuntimeSelection, BotSummary, BotTemplate, BotTidyUpConfig, BotUpdateInput,
-    BotsSnapshot,
+    Bot, BotAvatar, BotCreateInput, BotExclusiveSkill, BotHomeDocument, BotPageSummary,
+    BotRuntimeSelection, BotSummary, BotTemplate, BotTidyUpConfig, BotUpdateInput, BotsSnapshot,
 };
 
 #[path = "direct_store.rs"]
@@ -417,7 +416,6 @@ impl BotStore {
                 tidy_up: BotTidyUpConfig::default(),
                 items_stale_days: 5,
                 items_seen_event_id: 0,
-                connector: None,
                 sort_order: min_order - 1,
                 created_at: now,
                 updated_at: now,
@@ -576,9 +574,6 @@ impl BotStore {
                     return Err("无效的 Bot 工具审批策略".into());
                 }
                 bot.tool_policy = policy;
-            }
-            if let Some(connector_opt) = patch.connector {
-                bot.connector = connector_opt;
             }
             bot.updated_at = now_secs();
 
@@ -1138,8 +1133,17 @@ pub fn build_initial_soul(
     let custom_purpose = purpose.map(str::trim).filter(|s| !s.is_empty());
     if let Some(tpl) = template {
         let lead = custom_purpose.unwrap_or(tpl.purpose.as_str());
+        let boundaries = if tpl.boundaries.is_empty() {
+            "- 未经主人确认，不擅自修改外部仓库主分支或对外发送内容；先核实并汇报。".to_string()
+        } else {
+            tpl.boundaries
+                .iter()
+                .map(|b| format!("- {}", b.trim()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         return format!(
-            "# {bot_name}\n\n{lead}\n\n## 工作方式\n\n- 关注：{}\n- 负责：{}\n- 汇报：{}\n\n## 边界与禁忌\n\n- 未经主人确认，不擅自修改外部仓库主分支或对外发送内容；先核实并汇报。\n",
+            "# {bot_name}\n\n{lead}\n\n## 工作方式\n\n- 关注：{}\n- 负责：{}\n- 汇报：{}\n\n## 边界与禁忌\n\n{boundaries}\n",
             tpl.watches.trim(),
             tpl.does.trim(),
             tpl.reports.trim(),
@@ -2161,12 +2165,6 @@ fn insert_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
         serde_json::to_string(&bot.runtime).map_err(|e| format!("serialize runtime: {e}"))?;
     let tidy_up_json =
         serde_json::to_string(&bot.tidy_up).map_err(|e| format!("serialize tidy_up: {e}"))?;
-    let connector_json = bot
-        .connector
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| format!("serialize connector: {e}"))?;
     let kb_ids_json = serde_json::to_string(&bot.knowledge_base_ids)
         .map_err(|e| format!("serialize knowledge_base_ids: {e}"))?;
 
@@ -2174,9 +2172,9 @@ fn insert_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
         "INSERT INTO bots (
             id, slug, name, avatar_json, color, home_conversation_id, runtime_json,
             inherit_global_l1, knowledge_base_ids_json, paused, first_run, template_id, tidy_up_json,
-            items_stale_days, items_seen_event_id, connector_json, sort_order,
+            items_stale_days, items_seen_event_id, sort_order,
             created_at, updated_at, tool_policy_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             bot.id,
             bot.slug,
@@ -2193,7 +2191,6 @@ fn insert_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
             tidy_up_json,
             i64::from(bot.items_stale_days),
             bot.items_seen_event_id,
-            connector_json,
             bot.sort_order,
             bot.created_at,
             bot.updated_at,
@@ -2211,12 +2208,6 @@ fn update_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
         serde_json::to_string(&bot.runtime).map_err(|e| format!("serialize runtime: {e}"))?;
     let tidy_up_json =
         serde_json::to_string(&bot.tidy_up).map_err(|e| format!("serialize tidy_up: {e}"))?;
-    let connector_json = bot
-        .connector
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| format!("serialize connector: {e}"))?;
     let kb_ids_json = serde_json::to_string(&bot.knowledge_base_ids)
         .map_err(|e| format!("serialize knowledge_base_ids: {e}"))?;
 
@@ -2234,10 +2225,9 @@ fn update_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
             tidy_up_json = ?10,
             items_stale_days = ?11,
             items_seen_event_id = ?12,
-            connector_json = ?13,
-            updated_at = ?14,
-            tool_policy_json = ?15
-         WHERE id = ?16",
+            updated_at = ?13,
+            tool_policy_json = ?14
+         WHERE id = ?15",
         params![
             bot.name,
             avatar_json,
@@ -2251,7 +2241,6 @@ fn update_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
             tidy_up_json,
             i64::from(bot.items_stale_days),
             bot.items_seen_event_id,
-            connector_json,
             bot.updated_at,
             serde_json::to_string(&bot.tool_policy).map_err(|e| e.to_string())?,
             bot.id,
@@ -2266,7 +2255,7 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
         .prepare_cached(
             "SELECT id, slug, name, avatar_json, color, home_conversation_id, runtime_json,
                     inherit_global_l1, paused, first_run, template_id, tidy_up_json,
-                    items_stale_days, items_seen_event_id, connector_json, sort_order,
+                    items_stale_days, items_seen_event_id, sort_order,
                     created_at, updated_at, knowledge_base_ids_json, tool_policy_json
              FROM bots
              ORDER BY sort_order ASC, created_at DESC",
@@ -2277,16 +2266,12 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
             let avatar_raw: String = row.get(3)?;
             let runtime_raw: String = row.get(6)?;
             let tidy_raw: String = row.get(11)?;
-            let connector_raw: Option<String> = row.get(14)?;
-            let kb_ids_raw: Option<String> = row.get(18).ok();
+            let kb_ids_raw: Option<String> = row.get(17).ok();
 
             let avatar: BotAvatar = serde_json::from_str(&avatar_raw).unwrap_or_default();
             let runtime: BotRuntimeSelection =
                 serde_json::from_str(&runtime_raw).unwrap_or_default();
             let tidy_up: BotTidyUpConfig = serde_json::from_str(&tidy_raw).unwrap_or_default();
-            let connector: Option<BotConnectorSlot> = connector_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok());
             let knowledge_base_ids: Vec<String> = kb_ids_raw
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
@@ -2316,14 +2301,13 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
                 tidy_up,
                 items_stale_days: row.get::<_, i64>(12)?.max(0) as u32,
                 items_seen_event_id: row.get(13)?,
-                connector,
                 tool_policy: row
-                    .get::<_, Option<String>>(19)?
+                    .get::<_, Option<String>>(18)?
                     .and_then(|raw| serde_json::from_str(&raw).ok())
                     .unwrap_or_default(),
-                sort_order: row.get(15)?,
-                created_at: row.get(16)?,
-                updated_at: row.get(17)?,
+                sort_order: row.get(14)?,
+                created_at: row.get(15)?,
+                updated_at: row.get(16)?,
             })
         })
         .map_err(|e| format!("query load_all_bots: {e}"))?;
@@ -2609,6 +2593,11 @@ mod tests {
         assert!(tpl_home.join("AGENTS.md").is_file());
         assert!(tpl_home.join("CLAUDE.md").is_file());
         assert!(store.read_soul_summary_cached(&templated).is_some());
+        let templated_soul = store.read_soul_document(&templated.id).unwrap();
+        assert!(
+            templated_soul.content.contains("严格只读审查"),
+            "template boundaries should be written into SOUL.md"
+        );
 
         // 4. ADR-0004 manual ordering: newly created is at index 0; reorder preserves unmentioned new ones at front
         let list = store.list_bots();
@@ -2765,7 +2754,8 @@ mod tests {
                 INSERT INTO bots VALUES (
                     'bot_legacy', 'legacy', '旧版员工', '{\"kind\":\"mascot\",\"id\":\"seahorse\"}',
                     '#1d6bf0', NULL, '{\"followDefault\":true,\"agentRuntime\":{\"kind\":\"builtin\"}}',
-                    1, 0, 0, NULL, '{\"enabled\":true,\"every\":\"night\"}', 5, 0, NULL, 0, 1, 1
+                    1, 0, 0, NULL, '{\"enabled\":true,\"every\":\"night\"}', 5, 0,
+                    '{\"kind\":\"feishu\",\"enabled\":true,\"displayName\":\"Legacy Feishu\"}', 0, 1, 1
                 );",
             )
             .unwrap();

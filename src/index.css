@@ -325,6 +325,8 @@ html.windows body {
 .theme-transitions-ready .chat-dock-shell {
   transition:
     opacity var(--kv-dur-normal) var(--kv-ease-out),
+    transform var(--kv-dur-normal) var(--kv-ease-standard),
+    visibility 0s linear 0s,
     background-color var(--kv-dur-normal) var(--kv-ease-out),
     border-color var(--kv-dur-normal) var(--kv-ease-out);
 }

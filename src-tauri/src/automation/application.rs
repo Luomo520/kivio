@@ -352,7 +352,267 @@ struct BotExternalRunContext<'a> {
     activity: Option<crate::bots::AppBotActivityGuard<'a>>,
 }
 
+pub(crate) fn cancel_peer_bot_node(
+    app: &AppHandle,
+    remote_automation_id: &str,
+    node_id: &str,
+    bot_id: &str,
+) {
+    cancel_agent_generations(app, remote_automation_id, [node_id.to_string()]);
+    cancel_bot_agent_generations(app, remote_automation_id, [bot_id.to_string()]);
+}
+
+pub(crate) async fn run_peer_bot_node(
+    app: &AppHandle,
+    request: BotNodeRequest,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<NodeOutput, String> {
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("cancelled".to_string());
+    }
+    let remote_auto_id = request.automation_id.clone();
+    let node_id = request.node_id.clone();
+    let bot_id = request.bot_id.clone();
+    let cancel_watch = {
+        let cancelled = cancelled.clone();
+        async move {
+            loop {
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        }
+    };
+    tokio::select! {
+        res = run_local_bot_node(app, request) => res,
+        _ = cancel_watch => {
+            cancel_peer_bot_node(app, &remote_auto_id, &node_id, &bot_id);
+            Err("cancelled".to_string())
+        }
+    }
+}
+
+fn resolve_target_peer_environment(
+    app: &AppHandle,
+    raw_env: Option<&str>,
+) -> Result<Option<uuid::Uuid>, String> {
+    let Some(trimmed) = raw_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+    else {
+        return Ok(None);
+    };
+    let parsed =
+        uuid::Uuid::parse_str(trimmed).map_err(|_| format!("无效的目标设备 ID「{trimmed}」"))?;
+    if let Ok(svc) = crate::peer_handoff::ensure_service(app) {
+        if svc.store().environment_id() == parsed {
+            return Ok(None);
+        }
+    }
+    Ok(Some(parsed))
+}
+
+async fn wait_until_automation_run_cancelled(app: &AppHandle, run_id: &str) {
+    loop {
+        if is_run_cancelled(app, run_id) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+}
+
+async fn run_remote_bot_node(
+    app: &AppHandle,
+    request: BotNodeRequest,
+    target_env: uuid::Uuid,
+) -> Result<NodeOutput, String> {
+    use crate::app_mcp::peers::{post_persistent_peer_action, Action, AutomationBotOp};
+    use crate::peer_handoff::{LinkedSenderThread, PeerAccessLevel};
+
+    let svc = crate::peer_handoff::ensure_service(app)?;
+    let store = svc.store();
+    let link = store.get_outgoing(target_env).ok_or_else(|| {
+        format!(
+            "无法跨设备调用数字员工：当前主机尚未与目标设备（{target_env}）建立持久连接，请先在多设备工作台或「设置 → 远程访问」连接两台设备。"
+        )
+    })?;
+    if !crate::bots::remote::eligible(&link) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if crate::peer_handoff::parse_rfc3339_ms(&link.expires_at).is_none_or(|exp| exp <= now_ms) {
+            return Err(format!(
+                "无法跨设备调用数字员工：与设备「{}」的持久连接已过期，请重新打开多设备工作台或设置完成同步。",
+                link.label
+            ));
+        }
+        return Err(format!(
+            "无法跨设备调用数字员工：与设备「{}」的连接权限不足（需 Full Access 完全访问权限且非单任务受限连接）。",
+            link.label
+        ));
+    }
+
+    let request_id =
+        crate::bots::remote::digest(&[&request.automation_id, &request.run_id, &request.node_id]);
+    let sender = LinkedSenderThread {
+        environment_id: store.environment_id().to_string(),
+        thread_id: format!("auto:{}:{}", request.automation_id, request.run_id),
+        title: if request.automation_name.trim().is_empty() {
+            store.label()
+        } else {
+            format!("{} · {}", store.label(), request.automation_name.trim())
+        },
+    };
+    let start_action = Action::AutomationBot {
+        request: AutomationBotOp::Start {
+            request_id,
+            automation_id: request.automation_id.clone(),
+            automation_name: request.automation_name.clone(),
+            run_id: request.run_id.clone(),
+            node_id: request.node_id.clone(),
+            bot_id: request.bot_id.clone(),
+            mode: request.mode.clone(),
+            prompt: request.prompt.clone(),
+            subject: request.subject.clone(),
+            new_topic: request.new_topic,
+            silence_on_no_update: request.silence_on_no_update,
+            output_format: request.output_format.clone(),
+            output_schema: request.output_schema.clone(),
+        },
+    };
+
+    let parse_terminal = |payload: &Value| -> Option<Result<NodeOutput, String>> {
+        match payload["status"].as_str() {
+            Some("completed") => Some(
+                serde_json::from_value::<NodeOutput>(payload["output"].clone())
+                    .map_err(|e| format!("解析远端数字员工输出失败: {e}")),
+            ),
+            Some("cancelled") => Some(Err("cancelled".to_string())),
+            Some("failed") => Some(Err(payload["error"]
+                .as_str()
+                .unwrap_or("远端数字员工执行失败")
+                .to_string())),
+            _ => None,
+        }
+    };
+
+    let initial = tokio::select! {
+        res = post_persistent_peer_action(
+            store,
+            target_env,
+            &start_action,
+            Some(PeerAccessLevel::FullAccess),
+            Some(&sender),
+        ) => res.map_err(|err| format!("连接设备「{}」执行数字员工失败：{err}", link.label))?,
+        _ = wait_until_automation_run_cancelled(app, &request.run_id) => {
+            return Err("cancelled".to_string());
+        }
+    };
+
+    if let Some(done) = parse_terminal(&initial) {
+        return done;
+    }
+
+    let job_id = initial["jobId"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("设备「{}」返回了无效的跨设备任务回执", link.label))?
+        .to_string();
+
+    let mut consecutive_poll_errors = 0usize;
+    loop {
+        if is_run_cancelled(app, &request.run_id) {
+            let cancel_action = Action::AutomationBot {
+                request: AutomationBotOp::Cancel {
+                    job_id: job_id.clone(),
+                },
+            };
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                post_persistent_peer_action(
+                    store,
+                    target_env,
+                    &cancel_action,
+                    Some(PeerAccessLevel::FullAccess),
+                    Some(&sender),
+                ),
+            )
+            .await;
+            return Err("cancelled".to_string());
+        }
+
+        let poll_action = Action::AutomationBot {
+            request: AutomationBotOp::Poll {
+                job_id: job_id.clone(),
+                wait_ms: 15_000,
+            },
+        };
+        let poll_res = tokio::select! {
+            res = post_persistent_peer_action(
+                store,
+                target_env,
+                &poll_action,
+                Some(PeerAccessLevel::FullAccess),
+                Some(&sender),
+            ) => res,
+            _ = wait_until_automation_run_cancelled(app, &request.run_id) => {
+                let cancel_action = Action::AutomationBot {
+                    request: AutomationBotOp::Cancel { job_id },
+                };
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    post_persistent_peer_action(
+                        store,
+                        target_env,
+                        &cancel_action,
+                        Some(PeerAccessLevel::FullAccess),
+                        Some(&sender),
+                    ),
+                )
+                .await;
+                return Err("cancelled".to_string());
+            }
+        };
+
+        match poll_res {
+            Ok(payload) => {
+                consecutive_poll_errors = 0;
+                if let Some(done) = parse_terminal(&payload) {
+                    return done;
+                }
+            }
+            Err(err) => {
+                consecutive_poll_errors += 1;
+                if consecutive_poll_errors >= 3 {
+                    return Err(format!(
+                        "等待设备「{}」上的数字员工完成时连接中断：{err}",
+                        link.label
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
 pub(crate) async fn run_bot_node(
+    app: &AppHandle,
+    request: BotNodeRequest,
+) -> Result<NodeOutput, String> {
+    if request.prompt.trim().is_empty() {
+        return Err("Bot prompt is empty".to_string());
+    }
+    if is_run_cancelled(app, &request.run_id) {
+        return Err("cancelled".to_string());
+    }
+    if let Some(target_env) =
+        resolve_target_peer_environment(app, request.environment_id.as_deref())?
+    {
+        return run_remote_bot_node(app, request, target_env).await;
+    }
+    run_local_bot_node(app, request).await
+}
+
+async fn run_local_bot_node(
     app: &AppHandle,
     request: BotNodeRequest,
 ) -> Result<NodeOutput, String> {
@@ -384,7 +644,13 @@ pub(crate) async fn run_bot_node(
     };
     match mode {
         "inline" => {
-            run_agent_node(
+            let effective_prompt = kivio_work::automation::augment_bot_inline_prompt(
+                prompt,
+                request.silence_on_no_update,
+                request.output_format.as_deref(),
+                request.output_schema.as_deref(),
+            );
+            let raw = run_agent_node(
                 app,
                 AgentNodeRequest {
                     automation_id: request.automation_id,
@@ -393,11 +659,43 @@ pub(crate) async fn run_bot_node(
                     spec: serde_json::json!({
                         "runtimeKind": "bot",
                         "botId": bot.id,
-                        "prompt": prompt,
+                        "prompt": effective_prompt,
                     }),
                 },
             )
-            .await
+            .await?;
+            let output = kivio_work::automation::finalize_bot_inline_output(
+                &raw.text,
+                request.silence_on_no_update,
+                request.output_format.as_deref(),
+                request.output_schema.as_deref(),
+            )?;
+            let is_silenced = output
+                .json
+                .get("silenced")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !is_silenced
+                && request
+                    .output_format
+                    .as_deref()
+                    .is_some_and(|f| f.trim().eq_ignore_ascii_case("json"))
+            {
+                if let Some(schema_raw) = request
+                    .output_schema
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let schema_val: Value = serde_json::from_str(schema_raw)
+                        .map_err(|e| format!("输出结构 JSON 定义无效: {e}"))?;
+                    if kivio_work::automation::is_json_schema_object(&schema_val) {
+                        crate::chat::tools::schema::validate_arguments(&schema_val, &output.json)
+                            .map_err(|e| format!("数字员工返回的 JSON 未通过结构校验: {e}"))?;
+                    }
+                }
+            }
+            Ok(output)
         }
         "handoff" => {
             let auto_name = request.automation_name.trim();
@@ -700,7 +998,9 @@ async fn run_builtin_agent_node(
         );
     }
     crate::bots::tools::append_tools(app, &conversation_id, is_chat, &mut tools);
-    apply_agent_tool_whitelist(&mut tools, &spec.tool_ids, bot_ctx.is_some())?;
+    if bot_ctx.is_none() || !spec.tool_ids.is_empty() {
+        apply_agent_tool_whitelist(&mut tools, &spec.tool_ids, bot_ctx.is_some())?;
+    }
     strip_workflow_forbidden_tools(&mut tools);
     if !is_chat {
         ensure_skill_activate_tool(&mut tools);
@@ -974,6 +1274,13 @@ fn apply_agent_tool_whitelist(
     ids: &[String],
     is_bot_run: bool,
 ) -> Result<(), String> {
+    // For Bot runs without an explicit non-empty tool whitelist (e.g. `action.bot`
+    // inline mode), keep the Bot's full non-forbidden toolset (`write`, `edit`,
+    // `bash`, `html_render`, etc.) so built-in brain matches external CLI parity.
+    if is_bot_run && ids.is_empty() {
+        strip_workflow_forbidden_tools(tools);
+        return Ok(());
+    }
     // Read-only tools and the `skill` loader are always mounted so the Skill
     // slot can load bodies and the model can still `read` / search. `toolIds`
     // only opts in write/side-effect tools. Memory never mounts.
@@ -1021,6 +1328,8 @@ fn is_workflow_forbidden_tool(tool: &ChatToolDefinition) -> bool {
     is_memory_tool(tool)
         || is_automation_control_tool(tool)
         || crate::chat::sub_agent::is_sub_agent_tool_name(&tool.name)
+        || tool.name == crate::chat::code_exec::CODE_EXEC_NAME
+        || tool.id == "native__code_exec"
 }
 
 fn is_always_on_automation_tool(tool: &ChatToolDefinition) -> bool {
@@ -1542,10 +1851,14 @@ mod tests {
                     run_id: "bot-run".into(),
                     node_id: "bot".into(),
                     bot_id: bot.id.clone(),
+                    environment_id: None,
                     mode: "inline".into(),
                     prompt: "Check the model connection".into(),
                     subject: None,
                     new_topic: false,
+                    silence_on_no_update: false,
+                    output_format: None,
+                    output_schema: None,
                 },
             )
         };
@@ -1638,13 +1951,19 @@ mod tests {
     }
 
     #[test]
-    fn bot_run_keeps_bot_tools_without_manual_whitelist() {
+    fn bot_run_without_explicit_whitelist_keeps_write_shell_and_render_tools() {
         let mut tools = vec![
             tool("native__read", "read"),
             tool("native__bot_items", "bot_items"),
             tool("native__bot_memory_forget", "bot_memory_forget"),
             tool("native__bot_send", "bot_send"),
             tool("native__write_file", "write"),
+            tool("native__edit_file", "edit"),
+            tool("native__run_command", "bash"),
+            tool("native__html_render", "html_render"),
+            tool("native__memory_read", "memory_read"),
+            tool("native__automation", "automation"),
+            tool("native__task", "task"),
             skill_tool(),
         ];
         apply_agent_tool_whitelist(&mut tools, &[], true).unwrap();
@@ -1656,6 +1975,37 @@ mod tests {
                 "bot_items",
                 "bot_memory_forget",
                 "bot_send",
+                "write",
+                "edit",
+                "bash",
+                "html_render",
+                "skill"
+            ]
+        );
+    }
+
+    #[test]
+    fn bot_run_with_explicit_tool_ids_whitelists_non_readonly_tools() {
+        let mut tools = vec![
+            tool("native__read", "read"),
+            tool("native__bot_items", "bot_items"),
+            tool("native__bot_memory_forget", "bot_memory_forget"),
+            tool("native__bot_send", "bot_send"),
+            tool("native__write_file", "write"),
+            tool("native__run_command", "bash"),
+            tool("native__memory_read", "memory_read"),
+            skill_tool(),
+        ];
+        apply_agent_tool_whitelist(&mut tools, &["bash".into()], true).unwrap();
+        let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "read",
+                "bot_items",
+                "bot_memory_forget",
+                "bot_send",
+                "bash",
                 "skill"
             ]
         );
@@ -1709,7 +2059,7 @@ mod tests {
 
     #[test]
     fn sub_agent_tools_are_stripped_even_when_selected() {
-        for name in ["task"] {
+        for name in ["task", "code_exec"] {
             let mut tools = vec![
                 tool("native__read", "read"),
                 tool(&format!("native__{name}"), name),

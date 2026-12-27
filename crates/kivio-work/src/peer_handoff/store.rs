@@ -50,6 +50,12 @@ pub const MAX_PENDING_INVITES: usize = 16;
 pub const LOOPBACK_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const LIST_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Happy-Eyeballs head start given to direct host routes before probing Kivio Link cloud tunnel URLs.
+pub const DIRECT_ROUTE_HEAD_START: Duration = Duration::from_millis(250);
+
+pub fn is_kivio_link_tunnel_url(raw: &str) -> bool {
+    Url::parse(raw.trim()).is_ok_and(|u| u.path().contains("/kivio-link/t/"))
+}
 
 /// Downward-ordered access levels for linked environments.
 #[derive(
@@ -815,8 +821,10 @@ pub async fn probe_peer_descriptor(
     })
 }
 
-/// Races multiple candidate URLs concurrently and returns the first URL whose
-/// zero-credential `/api/v1/descriptor` answers with `expected_environment_id`.
+/// Races multiple candidate URLs with Happy-Eyeballs direct-first priority:
+/// direct host URLs (Tailscale / HTTPS / loopback) get a `DIRECT_ROUTE_HEAD_START`
+/// head start over Kivio Link cloud tunnel URLs (`/kivio-link/t/`), falling back
+/// immediately if all direct URLs fail sooner or once the head-start window elapses.
 pub async fn race_matching_peer_urls(
     urls: &[String],
     expected_environment_id: Uuid,
@@ -847,31 +855,76 @@ pub async fn race_matching_peer_urls(
         ));
     }
 
-    let futures: Vec<_> = normalized_urls
-        .into_iter()
-        .map(|url| {
-            let timeout = timeout_override.unwrap_or_else(|| probe_timeout_for_url(&url));
-            Box::pin(async move {
-                let descriptor = probe_peer_descriptor(&url, timeout).await?;
-                if descriptor.environment_id != expected_environment_id {
-                    let mut mismatch = PeerLinkError::new(
-                        PeerLinkErrorReason::Unreachable,
-                        format!(
-                            "{url} answered as a different environment ({}).",
-                            descriptor.label
-                        ),
-                    );
-                    mismatch.answered_as = Some(descriptor.label);
-                    return Err(mismatch);
-                }
-                Ok::<_, PeerLinkError>((url, descriptor))
-            })
+    let make_probe = |url: String| {
+        let timeout = timeout_override.unwrap_or_else(|| probe_timeout_for_url(&url));
+        Box::pin(async move {
+            let descriptor = probe_peer_descriptor(&url, timeout).await?;
+            if descriptor.environment_id != expected_environment_id {
+                let mut mismatch = PeerLinkError::new(
+                    PeerLinkErrorReason::Unreachable,
+                    format!(
+                        "{url} answered as a different environment ({}).",
+                        descriptor.label
+                    ),
+                );
+                mismatch.answered_as = Some(descriptor.label);
+                return Err(mismatch);
+            }
+            Ok::<_, PeerLinkError>((url, descriptor))
         })
-        .collect();
+    };
 
-    match futures::future::select_ok(futures).await {
-        Ok((matched, _remaining)) => Ok(matched),
-        Err(last_err) => Err(last_err),
+    let (tunnel_urls, direct_urls): (Vec<String>, Vec<String>) = normalized_urls
+        .into_iter()
+        .partition(|u| is_kivio_link_tunnel_url(u));
+
+    if direct_urls.is_empty() || tunnel_urls.is_empty() {
+        let all: Vec<_> = direct_urls
+            .into_iter()
+            .chain(tunnel_urls)
+            .map(make_probe)
+            .collect();
+        return futures::future::select_ok(all)
+            .await
+            .map(|(matched, _)| matched);
+    }
+
+    let mut direct_race =
+        futures::future::select_ok(direct_urls.into_iter().map(make_probe).collect::<Vec<_>>());
+    tokio::select! {
+        biased;
+        res = &mut direct_race => {
+            match res {
+                Ok((matched, _)) => return Ok(matched),
+                Err(_) => {
+                    // All direct routes failed immediately; fall back to Kivio Link tunnel right away.
+                    let tunnel_futures: Vec<_> = tunnel_urls.into_iter().map(make_probe).collect();
+                    return futures::future::select_ok(tunnel_futures)
+                        .await
+                        .map(|(matched, _)| matched);
+                }
+            }
+        }
+        _ = tokio::time::sleep(DIRECT_ROUTE_HEAD_START) => {}
+    }
+
+    // Direct routes are still pending past head start; launch tunnel fallback concurrently.
+    let mut tunnel_race =
+        futures::future::select_ok(tunnel_urls.into_iter().map(make_probe).collect::<Vec<_>>());
+    tokio::select! {
+        biased;
+        direct_res = &mut direct_race => {
+            match direct_res {
+                Ok((matched, _)) => Ok(matched),
+                Err(_) => tunnel_race.await.map(|(matched, _)| matched),
+            }
+        }
+        tunnel_res = &mut tunnel_race => {
+            match tunnel_res {
+                Ok((matched, _)) => Ok(matched),
+                Err(_) => direct_race.await.map(|(matched, _)| matched),
+            }
+        }
     }
 }
 

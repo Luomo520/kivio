@@ -1,9 +1,11 @@
+import { useSyncExternalStore } from 'react'
 import { FolderIcon as FolderOpen } from '../../components/FileIcon'
 import { RefreshCw } from 'lucide-react'
 import { open } from '../../api/environmentDialog'
+import { environmentCapabilities, subscribeEnvironmentCapabilities } from '../../api/environmentView'
 import { isRemoteWebSession } from '../../api/remoteBridge'
 import { homeDir, join } from '@tauri-apps/api/path'
-import { Select, Input } from '../public/controls'
+import { Select, Input, Toggle } from '../public/controls'
 import { SettingRow, SettingsGroup } from '../components'
 import { Button } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
@@ -35,6 +37,7 @@ interface ChatTabProps {
   chatMaxOutputSourceLabel: string
   chatMaxOutputModelLabel: string
   onUpdateChat: (updates: Partial<NonNullable<SettingsData['chat']>>) => void
+  onUpdateChatTools: (updates: Partial<ChatToolsConfig>) => void
   onUpdateNativeTools: (updates: Partial<NonNullable<ChatToolsConfig['nativeTools']>>) => void
 }
 
@@ -49,8 +52,18 @@ export function ChatTab({
   chatMaxOutputSourceLabel,
   chatMaxOutputModelLabel,
   onUpdateChat,
+  onUpdateChatTools,
   onUpdateNativeTools,
 }: ChatTabProps) {
+  const envCapabilities = useSyncExternalStore(
+    subscribeEnvironmentCapabilities,
+    environmentCapabilities,
+    environmentCapabilities,
+  )
+  const canEditToolSecurity =
+    envCapabilities.sessionTier === 'local_admin' ||
+    envCapabilities.sessionTier === 'owner_full_device'
+
   return (
     <>
       <SettingsGroup title={lang === 'zh' ? '个人资料' : 'Profile'}>
@@ -150,6 +163,18 @@ export function ChatTab({
               { value: 'zh-Hant', label: '繁體中文' },
               { value: 'en', label: 'English' },
             ]}
+          />
+        </SettingRow>
+
+        <SettingRow
+          label={t.codeMode}
+          description={canEditToolSecurity ? t.codeModeHint : `${t.codeModeHint} ${t.codeModeRestrictedHint}`}
+        >
+          <Toggle
+            ariaLabel={t.codeMode}
+            checked={chatTools.codeMode ?? true}
+            disabled={!canEditToolSecurity}
+            onChange={(codeMode) => onUpdateChatTools({ codeMode })}
           />
         </SettingRow>
 

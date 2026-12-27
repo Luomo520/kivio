@@ -463,6 +463,15 @@ pub async fn summarize_history_with_budget(
         Ok(None)
     };
     let mut instructions = SUMMARY_PROMPT.to_owned();
+    if let Some(custom) = options
+        .custom_instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        instructions.push_str("\nAdditional user instructions for this summary (follow these priorities while keeping factual accuracy):\n");
+        instructions.push_str(custom);
+    }
     if summary_target < max_output as usize {
         instructions.push_str(&format!("\nAim for at most {summary_target} tokens of summary text, including headings. Use a short paragraph or bullets when the history is brief."));
     }
@@ -1332,5 +1341,49 @@ mod tests {
         let (plan, _) = result.expect("history must be compactable across developer notice");
         assert!(plan.covered.end <= 4);
         assert_eq!(history.last().unwrap().text_content(), "next user question");
+    }
+
+    #[tokio::test]
+    async fn custom_instructions_are_forwarded_into_compaction_system_prompt() {
+        struct CapturePrompt(std::sync::Mutex<Option<String>>);
+        impl ModelRuntime for CapturePrompt {
+            fn generate<'a>(
+                &'a self,
+                call: ModelCall,
+                _sink: &'a mut dyn ModelOutputSink,
+            ) -> ProviderFuture<'a, Result<GenerateOutput, ModelError>> {
+                let sys = call
+                    .history
+                    .first()
+                    .map(|m| m.text_content())
+                    .unwrap_or_default();
+                *self.0.lock().unwrap() = Some(sys);
+                Box::pin(async { Ok(GenerateOutput::text("Goal: ok".into(), None)) })
+            }
+        }
+        let runtime = CapturePrompt(std::sync::Mutex::new(None));
+        let history = vec![
+            RuntimeMessage::from("first user question ".repeat(600)),
+            RuntimeMessage::text(
+                ModelRole::Assistant,
+                "first assistant answer ".repeat(1_300),
+            ),
+            RuntimeMessage::from("second user question"),
+            RuntimeMessage::text(ModelRole::Assistant, "second assistant answer"),
+        ];
+        let mut options = SummaryOptions::new("summary-provider", "model", 8_000);
+        options.automatic = false;
+        options.options.max_tokens = 1_024;
+        options.custom_instructions = Some("保留接口契约与错误码约定".into());
+        let outcome =
+            summarize_history_with_budget(&runtime, &options, &history, None, None, None, None)
+                .await
+                .unwrap();
+        assert!(outcome.is_some());
+        let captured = runtime.0.lock().unwrap().clone().unwrap_or_default();
+        assert!(
+            captured.contains("保留接口契约与错误码约定"),
+            "compaction system prompt must include custom_instructions, got: {captured}"
+        );
     }
 }

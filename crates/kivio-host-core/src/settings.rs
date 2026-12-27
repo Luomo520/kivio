@@ -2037,6 +2037,8 @@ pub struct ToolPermissionRule {
 pub struct ChatToolsConfig {
     #[serde(default = "default_true")]
     pub tools_on_demand: bool,
+    #[serde(default = "default_true")]
+    pub code_mode: bool,
     pub lsp_servers: Vec<crate::lsp::LspServerConfig>,
     pub enabled: bool,
     pub servers: Vec<ChatMcpServer>,
@@ -2163,6 +2165,7 @@ impl Default for ChatToolsConfig {
     fn default() -> Self {
         Self {
             tools_on_demand: true,
+            code_mode: true,
             enabled: false,
             servers: Vec::new(),
             lsp_servers: Vec::new(),
@@ -5716,6 +5719,15 @@ mod tests {
         assert_eq!(
             cfg.max_tool_output_chars,
             Some(DEFAULT_MAX_TOOL_OUTPUT_CHARS)
+        );
+        assert!(cfg.code_mode);
+
+        let disabled: ChatToolsConfig =
+            serde_json::from_value(serde_json::json!({ "codeMode": false })).unwrap();
+        assert!(!disabled.code_mode);
+        assert_eq!(
+            serde_json::to_value(&disabled).unwrap()["codeMode"],
+            serde_json::Value::Bool(false)
         );
     }
 

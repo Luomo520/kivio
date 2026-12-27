@@ -23,10 +23,7 @@ use crate::host::{AppHandle, Manager};
 use serde_json::Value;
 
 use crate::chat::tools::{call_typed, ArgumentPolicy, ToolTimeout};
-use crate::native_tools::{
-    build_delivery_artifact_for_path, resolve_tool_read_path, FileMutationResult,
-    NativeToolWorkspace, ShellToolOutcome,
-};
+use crate::native_tools::{FileMutationResult, NativeToolWorkspace, ShellToolOutcome};
 use crate::settings::{ChatNativeToolsConfig, Settings};
 use crate::state::AppState;
 
@@ -36,10 +33,9 @@ use super::types::{
     native_glob_files_tool, native_html_preview_tool, native_html_render_tool,
     native_kill_background_tool, native_knowledge_search_tool, native_list_dir_tool,
     native_memory_modify_tool, native_memory_read_tool, native_memory_search_tool,
-    native_present_artifacts_tool, native_read_file_tool, native_run_command_tool,
-    native_save_assistant_tool, native_search_files_tool, native_web_fetch_tool,
-    native_web_search_tool, native_write_file_tool, ChatToolArtifact, ChatToolDefinition,
-    McpToolCallResult, PRESENT_ARTIFACTS_ARGUMENTS_MAX_CHARS,
+    native_read_file_tool, native_run_command_tool, native_save_assistant_tool,
+    native_search_files_tool, native_web_fetch_tool, native_web_search_tool,
+    native_write_file_tool, ChatToolDefinition, McpToolCallResult,
 };
 
 /// Gate signature mirrors `list_native_builtin_tool_defs(native,
@@ -362,20 +358,6 @@ pub static NATIVE_TOOLS: &[NativeToolEntry] = &[
     },
     NativeToolEntry {
         load_mode: ToolLoadMode::OnDemand,
-        name: "present_artifacts",
-        def: native_present_artifacts_tool,
-        enabled: |_, _, _| true,
-        parallel_safe: false,
-        timeout: ToolTimeout::Default,
-        arguments: ArgumentPolicy::Schema,
-        bypasses_approval: true,
-        read_only: true,
-        read_only_actions: &[],
-        requires_session_consent: false,
-        call: NativeToolCall::SyncResult(call_present_artifacts),
-    },
-    NativeToolEntry {
-        load_mode: ToolLoadMode::OnDemand,
         name: crate::html_render::HTML_RENDER_TOOL,
         def: native_html_render_tool,
         enabled: |_, _, _| true,
@@ -633,6 +615,48 @@ pub static NATIVE_TOOLS: &[NativeToolEntry] = &[
         read_only_actions: &[],
         requires_session_consent: true,
         call: NativeToolCall::SubAgent(crate::chat::sub_agent::task::dispatch),
+    },
+    NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
+        name: crate::chat::code_exec::CODE_EXEC_NAME,
+        def: crate::chat::code_exec::native_code_exec_tool,
+        enabled: |_, _, _| false,
+        parallel_safe: false,
+        timeout: ToolTimeout::Managed,
+        arguments: ArgumentPolicy::Schema,
+        bypasses_approval: true,
+        read_only: true,
+        read_only_actions: &[],
+        requires_session_consent: false,
+        call: NativeToolCall::HostMediated,
+    },
+    NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
+        name: crate::mcp::types::TOOL_SEARCH_NAME,
+        def: crate::mcp::types::native_tool_search_tool,
+        enabled: |_, _, _| false,
+        parallel_safe: true,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
+        bypasses_approval: true,
+        read_only: true,
+        read_only_actions: &[],
+        requires_session_consent: false,
+        call: NativeToolCall::Conversation(crate::chat::tool_on_demand::call_tool_search),
+    },
+    NativeToolEntry {
+        load_mode: ToolLoadMode::Essential,
+        name: crate::mcp::types::TOOL_CALL_NAME,
+        def: crate::mcp::types::native_tool_call_tool,
+        enabled: |_, _, _| false,
+        parallel_safe: false,
+        timeout: ToolTimeout::Default,
+        arguments: ArgumentPolicy::Schema,
+        bypasses_approval: false,
+        read_only: false,
+        read_only_actions: &[],
+        requires_session_consent: false,
+        call: NativeToolCall::Conversation(crate::chat::tool_on_demand::call_tool_call_fallback),
     },
     NativeToolEntry {
         load_mode: ToolLoadMode::OnDemand,
@@ -893,10 +917,7 @@ fn shell_tool_result(
     content: String,
     outcome: ShellToolOutcome,
 ) -> Result<McpToolCallResult, String> {
-    let mut result = text_tool_result(content);
-    result.structured_content =
-        Some(serde_json::to_value(outcome).map_err(|error| error.to_string())?);
-    Ok(result)
+    super::registry::shell_tool_result(content, outcome)
 }
 
 fn call_html_tool<'a>(
@@ -1723,15 +1744,30 @@ fn call_run_command(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
             .native_ctx
             .filter(|context| context.depth == 0)
             .map(|context| crate::chat::goal::workspace_busy(ctx.state, &context.conversation_id));
-        let (content, mut outcome) = crate::native_tools::run_command_with_outcome(
-            ctx.workspace,
-            ctx.arguments,
-            Some(ctx.state),
-            owner.as_deref(),
-            ctx.native_ctx
-                .map_or(&[], |context| context.vault_environment),
-        )
-        .await?;
+        let allow_secret_env = ctx
+            .native_ctx
+            .map_or(true, |context| context.allow_secret_env);
+        let (content, mut outcome) = if allow_secret_env {
+            crate::native_tools::run_command_with_outcome(
+                ctx.workspace,
+                ctx.arguments,
+                Some(ctx.state),
+                owner.as_deref(),
+                ctx.native_ctx
+                    .map_or(&[], |context| context.vault_environment),
+            )
+            .await?
+        } else {
+            let restricted = kivio_tools::NoSecretEnvShellRuntime(ctx.state);
+            crate::native_tools::run_command_with_exit_outcome(
+                ctx.workspace,
+                ctx.arguments,
+                Some(&restricted),
+                owner.as_deref(),
+                &[],
+            )
+            .await?
+        };
         outcome.workspace_busy_at_start = workspace_busy_at_start;
         shell_tool_result(content, outcome)
     })
@@ -1849,121 +1885,6 @@ fn string_list_argument(arguments: &Value, name: &str) -> Result<Vec<String>, St
     Ok(items)
 }
 
-fn local_file_artifact(
-    workspace: &NativeToolWorkspace,
-    path: &str,
-) -> Result<ChatToolArtifact, String> {
-    let resolved = resolve_tool_read_path(workspace, path)?;
-    if !resolved.is_file() {
-        return Err(format!("Not a readable file: {path}"));
-    }
-    build_delivery_artifact_for_path(&resolved)
-}
-
-fn call_present_artifacts(
-    workspace: &NativeToolWorkspace,
-    arguments: &Value,
-) -> Result<McpToolCallResult, String> {
-    let mode = match arguments.get("mode") {
-        None => "prepare",
-        Some(Value::String(value)) if value == "prepare" => "prepare",
-        Some(Value::String(value)) if value == "preview" => "preview",
-        Some(_) => return Err("present_artifacts mode must be prepare or preview".to_string()),
-    };
-    let encoded = serde_json::to_string(arguments).unwrap_or_default();
-    if encoded.chars().count() > PRESENT_ARTIFACTS_ARGUMENTS_MAX_CHARS {
-        return Err(
-            "present_artifacts arguments are too large. Pass only artifact_ids or paths; never file contents, base64, or data URLs."
-                .to_string(),
-        );
-    }
-    let artifact_ids = crate::chat::artifacts::input_artifact_ids(arguments)?;
-    let paths = string_list_argument(arguments, "paths")?;
-    if artifact_ids.is_empty() && paths.is_empty() {
-        return Err("present_artifacts requires artifact_ids or paths".to_string());
-    }
-    if artifact_ids.len() + paths.len() > 16 {
-        return Err("present_artifacts accepts at most 16 files".to_string());
-    }
-    let (artifact_ids, invalid_ids): (Vec<_>, Vec<_>) = artifact_ids
-        .into_iter()
-        .partition(|id| crate::chat::artifacts::is_valid_artifact_id(id));
-    let invalid_id_notice = if invalid_ids.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "Invalid artifact ID(s): {}. Use exact art_ IDs returned by tools. For local files, pass paths and omit artifact_ids or use artifact_ids: []; never invent placeholder IDs.",
-            invalid_ids.join(", "),
-        ))
-    };
-
-    // 模型常把生成图的 artifact 名（generated-image-1.png）当成 path 一起传进来。
-    // 单个 path 读不到不能废掉整次调用，否则同一调用里的 artifact_ids 也一起丢，图就不显示了。
-    let mut artifacts = Vec::new();
-    let mut skipped = Vec::new();
-    for path in &paths {
-        match local_file_artifact(workspace, path) {
-            Ok(artifact) => artifacts.push(artifact),
-            Err(err) => skipped.push(err),
-        }
-    }
-    if artifacts.is_empty() && artifact_ids.is_empty() {
-        if let Some(notice) = invalid_id_notice {
-            skipped.push(notice);
-        }
-        return Err(skipped.join("; "));
-    }
-    let caption = arguments
-        .get("caption")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    let mut structured = serde_json::json!({
-        "type": "artifact_presentation",
-        "artifactIds": artifact_ids,
-        "mode": mode,
-    });
-    if let Some(caption) = caption {
-        structured["caption"] = Value::String(caption);
-    }
-    // 结果必须如实说清「展示了几个」。此前无条件写 "Selected files will be displayed"
-    // 再追加一句 "Skipped ..."，模型收到的是自相矛盾的两句话（说要展示、又说跳过了），
-    // 无法判断成没成，于是回空响应把整轮卡死（实测 out=4 tokens，稳定复现）。
-    let shown = artifact_ids.len() + artifacts.len();
-    let mut content = if mode == "prepare" {
-        format!("Prepared {shown} file(s) for final-answer references. No expanded preview was displayed. Place only necessary file references beside their explanation in your final answer.")
-    } else if shown == 1 {
-        "Displayed 1 file in the response.".to_string()
-    } else {
-        format!("Displayed {shown} files in the response.")
-    };
-    if !skipped.is_empty() {
-        // 措辞对准模型的真实错误：它把生成文件当本地路径传了。明说下次别再传 paths，
-        // 且明确「本次展示未受影响」，避免它以为整体失败而不敢往下说话。
-        content.push_str(&format!(
-            "\n\nIgnored {} unreadable path(s): {}. \
-             Generated files are addressed by artifact_ids only — do not pass them in paths. \
-             This did not affect the files listed above.",
-            skipped.len(),
-            skipped.join("; "),
-        ));
-    }
-    if let Some(notice) = invalid_id_notice {
-        content.push_str(&format!(
-            "\n\n{notice} These IDs were ignored; the valid files listed above are unaffected."
-        ));
-    }
-    Ok(McpToolCallResult {
-        content,
-        is_error: false,
-        raw: structured.clone(),
-        artifacts,
-        structured_content: Some(structured),
-        follow_up_user_messages: Vec::new(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1994,13 +1915,13 @@ mod tests {
             assert!(direct.content.contains("KIVIO_FG_STATUS"));
             assert_eq!(
                 direct.structured_content,
-                Some(json!({"status":"exited","code":0})),
+                Some(json!({"status":"exited","code":0,"exit_code":0,"truncated":false})),
             );
             let projected = crate::chat::tool_output::from_mcp(&bash, direct).unwrap();
             assert!(projected.content.contains("exit_code: 0"));
             assert_eq!(
                 projected.structured_content,
-                Some(json!({"status":"exited","code":0})),
+                Some(json!({"status":"exited","code":0,"exit_code":0,"truncated":false})),
             );
 
             for code in [0, 7] {
@@ -2018,7 +1939,10 @@ mod tests {
                 .unwrap();
                 let started = started.structured_content.unwrap();
                 let job_id = started["job_id"].as_str().unwrap();
-                assert_eq!(started, json!({"status":"running","job_id":job_id}));
+                assert_eq!(
+                    started,
+                    json!({"status":"running","truncated":false,"job_id":job_id})
+                );
                 let finished = call_tool(
                     app,
                     &state,
@@ -2032,7 +1956,9 @@ mod tests {
                 assert!(finished.content.contains(&format!("exit_code: {code}")));
                 assert_eq!(
                     finished.structured_content,
-                    Some(json!({"status":"exited","code":code,"job_id":job_id})),
+                    Some(
+                        json!({"status":"exited","code":code,"exit_code":code,"truncated":false,"job_id":job_id})
+                    ),
                 );
             }
             let jobs = call_tool(app, &state, &output, json!({}), None, None)
@@ -2066,6 +1992,9 @@ mod tests {
             "goal_wait",
             "ask_user",
             "task",
+            "code_exec",
+            "tool_search",
+            "tool_call",
         ];
         let on_demand = [
             "knowledge_search",
@@ -2074,7 +2003,6 @@ mod tests {
             "ls",
             "bash_output",
             "kill_background",
-            "present_artifacts",
             "html_render",
             "html_preview",
             "kivio_inspect",
@@ -2116,6 +2044,7 @@ mod tests {
         for name in [
             "bash",
             "task",
+            "code_exec",
             "delegate_task",
             "create_threads",
             "kivio_thread_wait",
@@ -2392,7 +2321,6 @@ mod tests {
         "bash_output",
         "kill_background",
         "save_assistant",
-        "present_artifacts",
         "html_render",
         "html_preview",
         "kivio_inspect",
@@ -2411,6 +2339,9 @@ mod tests {
         "schedule",
         "ask_user",
         "task",
+        "code_exec",
+        "tool_search",
+        "tool_call",
         "orchestrator_capabilities",
         "delegate_task",
         "create_threads",
@@ -2463,6 +2394,7 @@ mod tests {
                 "glob",
                 "bash_output",
                 "task",
+                "tool_search",
                 "orchestrator_capabilities",
                 "delegate_task",
                 "task_status",
@@ -2484,7 +2416,6 @@ mod tests {
             bypass,
             [
                 "advisor",
-                "present_artifacts",
                 "html_render",
                 "html_preview",
                 "memory_read",
@@ -2500,6 +2431,8 @@ mod tests {
                 "goal_wait",
                 "schedule",
                 "ask_user",
+                "code_exec",
+                "tool_search",
                 "task_status",
                 "kivio_thread_wait",
                 "kivio_pending_request",
@@ -2530,13 +2463,14 @@ mod tests {
                 "grep",
                 "glob",
                 "bash_output",
-                "present_artifacts",
                 "html_render",
                 "html_preview",
                 "kivio_inspect",
                 "memory_read",
                 "memory_search",
                 "get_goal",
+                "code_exec",
+                "tool_search",
                 "orchestrator_capabilities",
                 "task_status",
                 "kivio_thread_list",
@@ -2615,26 +2549,18 @@ mod tests {
             working_directory: String::new(),
             workspace_roots: Vec::new(),
         };
-        assert_eq!(
-            names(&off, true, false),
-            ["present_artifacts", "html_render", "html_preview"]
-        );
+        assert_eq!(names(&off, true, false), ["html_render", "html_preview"]);
 
         // web_search requires both the toggle and a configured provider key.
         let mut search_only = off.clone();
         search_only.web_search = true;
         assert_eq!(
             names(&search_only, false, false),
-            ["present_artifacts", "html_render", "html_preview"]
+            ["html_render", "html_preview"]
         );
         assert_eq!(
             names(&search_only, true, false),
-            [
-                "web_search",
-                "present_artifacts",
-                "html_render",
-                "html_preview"
-            ]
+            ["web_search", "html_render", "html_preview"]
         );
 
         // read_file gate exposes the whole read-side group, in order.
@@ -2646,7 +2572,6 @@ mod tests {
                 "read",
                 "grep",
                 "glob",
-                "present_artifacts",
                 "html_render",
                 "html_preview",
                 "kivio_inspect"
@@ -2659,26 +2584,20 @@ mod tests {
         write_only.write_file = true;
         assert_eq!(
             names(&write_only, false, false),
-            ["write", "present_artifacts", "html_render", "html_preview"]
+            ["write", "html_render", "html_preview"]
         );
 
         let mut automation_only = off.clone();
         automation_only.automation = true;
         assert_eq!(
             names(&automation_only, false, false),
-            [
-                "automation",
-                "present_artifacts",
-                "html_render",
-                "html_preview",
-            ]
+            ["automation", "html_render", "html_preview"]
         );
 
         // memory gate is independent of native toggles.
         assert_eq!(
             names(&off, false, true),
             [
-                "present_artifacts",
                 "html_render",
                 "html_preview",
                 "memory_read",
@@ -2717,7 +2636,6 @@ mod tests {
                 "bash",
                 "bash_output",
                 "kill_background",
-                "present_artifacts",
                 "html_render",
                 "html_preview",
                 "kivio_inspect",
@@ -2727,216 +2645,5 @@ mod tests {
                 "memory_search",
             ]
         );
-    }
-    #[test]
-    fn present_artifacts_keeps_local_image_when_model_adds_dummy_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("board.png");
-        image::RgbaImage::new(2, 2).save(&path).unwrap();
-        let result = call_present_artifacts(
-            &NativeToolWorkspace::standalone(),
-            &serde_json::json!({
-                "artifact_ids": ["dummy"], "paths": [path], "mode": "prepare", "caption": ""
-            }),
-        )
-        .expect("valid local image must remain usable");
-        assert_eq!(result.artifacts.len(), 1);
-        assert_eq!(
-            result.structured_content.as_ref().unwrap()["artifactIds"],
-            serde_json::json!([])
-        );
-        assert!(
-            result.content.contains("Prepared 1 file"),
-            "{}",
-            result.content
-        );
-        assert!(result.content.contains("dummy"));
-    }
-
-    #[test]
-    fn present_artifacts_reports_invalid_ids_and_retains_valid_selection() {
-        let workspace = NativeToolWorkspace::standalone();
-        for mode in ["prepare", "preview"] {
-            let result = call_present_artifacts(
-                &workspace,
-                &serde_json::json!({
-                    "artifact_ids": ["dummy", "art_existing"], "paths": [], "mode": mode
-                }),
-            )
-            .unwrap();
-            assert_eq!(
-                result.structured_content.unwrap()["artifactIds"],
-                serde_json::json!(["art_existing"])
-            );
-            assert!(result.content.contains("1 file"));
-            assert!(result.content.contains("dummy"));
-        }
-        let error = call_present_artifacts(
-            &workspace,
-            &serde_json::json!({
-                "artifact_ids": ["dummy"], "paths": []
-            }),
-        )
-        .unwrap_err();
-        assert!(error.contains("artifact_ids: []"), "{error}");
-        assert!(!error.contains("Prepared"));
-        assert!(call_present_artifacts(
-            &workspace,
-            &serde_json::json!({
-                "artifact_ids": [], "paths": []
-            })
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn present_artifacts_returns_deduplicated_structured_ids() {
-        let workspace = NativeToolWorkspace::standalone();
-        let result = call_present_artifacts(
-            &workspace,
-            &serde_json::json!({
-                "artifact_ids": ["art_a", "art_a", "art_b"],
-                "caption": "Preview"
-            }),
-        )
-        .expect("presentation result");
-        assert_eq!(
-            result.structured_content,
-            Some(serde_json::json!({
-                "type": "artifact_presentation",
-                "artifactIds": ["art_a", "art_b"],
-                "mode": "prepare",
-                "caption": "Preview"
-            }))
-        );
-        assert!(result.artifacts.is_empty());
-    }
-
-    #[test]
-    fn present_artifacts_keeps_ids_when_a_path_is_unreadable() {
-        // 模型把生成图的 artifact 名当 path 传进来时，artifact_ids 仍须生效。
-        let workspace = NativeToolWorkspace::standalone();
-        let result = call_present_artifacts(
-            &workspace,
-            &serde_json::json!({
-                "artifact_ids": ["art_a"],
-                "paths": ["generated-image-1.png"]
-            }),
-        )
-        .expect("presentation survives an unreadable path");
-        assert!(result.artifacts.is_empty());
-        assert_eq!(
-            result.structured_content.as_ref().unwrap()["artifactIds"],
-            serde_json::json!(["art_a"])
-        );
-        assert!(result.content.contains("generated-image-1.png"));
-
-        // 回给模型的文本必须自洽：明说展示了 1 个，且声明本次展示未受影响。
-        // 此前是无条件的 "Selected files will be displayed" + "Skipped ..."，两句矛盾，
-        // 模型判断不出成没成而回空响应，整轮卡死（实测 out=4 tokens，稳定复现）。
-        assert!(
-            result.content.contains("Prepared 1 file"),
-            "must state how many were shown, got: {}",
-            result.content
-        );
-        assert!(
-            result.content.contains("did not affect"),
-            "must tell the model the presentation still succeeded, got: {}",
-            result.content
-        );
-        assert!(
-            !result.content.contains("will be displayed"),
-            "must not promise a future display alongside a skip notice"
-        );
-        // 顺带引导模型别再拿生成文件当 path 传。
-        assert!(result.content.contains("artifact_ids"));
-
-        // 全部无效时仍报错。
-        assert!(call_present_artifacts(
-            &workspace,
-            &serde_json::json!({ "paths": ["generated-image-1.png"] })
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn present_artifacts_reports_plural_and_stays_clean_without_skips() {
-        let workspace = NativeToolWorkspace::standalone();
-        let result = call_present_artifacts(
-            &workspace,
-            &serde_json::json!({ "artifact_ids": ["art_a", "art_b"], "mode": "preview" }),
-        )
-        .expect("presentation result");
-        assert!(
-            result.content.contains("Displayed 2 files"),
-            "got: {}",
-            result.content
-        );
-        // 没有跳过项时不该出现任何「忽略/未受影响」的噪音。
-        assert!(!result.content.contains("Ignored"));
-        assert!(!result.content.contains("did not affect"));
-    }
-
-    #[test]
-    fn present_artifacts_loads_existing_local_file() {
-        let path = std::env::temp_dir().join(format!(
-            "kivio-present-artifact-{}.txt",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::write(&path, b"hello").expect("write test file");
-        let workspace = NativeToolWorkspace::standalone();
-        let result = call_present_artifacts(
-            &workspace,
-            &serde_json::json!({ "paths": [path.to_string_lossy()] }),
-        )
-        .expect("presentation result");
-        std::fs::remove_file(&path).ok();
-
-        assert_eq!(result.artifacts.len(), 1);
-        assert_eq!(
-            result.artifacts[0].name,
-            path.file_name().unwrap().to_string_lossy()
-        );
-        assert_eq!(result.artifacts[0].mime_type, "text/plain");
-        assert!(result.artifacts[0].path.as_deref().is_some_and(
-            |value| value.ends_with(path.file_name().unwrap().to_string_lossy().as_ref())
-        ));
-        assert_eq!(
-            result.structured_content,
-            Some(serde_json::json!({
-                "type": "artifact_presentation",
-                "artifactIds": [],
-                "mode": "prepare"
-            }))
-        );
-    }
-
-    #[test]
-    fn present_artifacts_rejects_oversized_payload() {
-        let workspace = NativeToolWorkspace::standalone();
-        let err = call_present_artifacts(
-            &workspace,
-            &serde_json::json!({
-                "artifact_ids": ["art_a"],
-                "caption": "x".repeat(PRESENT_ARTIFACTS_ARGUMENTS_MAX_CHARS),
-            }),
-        )
-        .expect_err("oversized payload");
-        assert!(err.contains("too large"), "{err}");
-    }
-
-    #[test]
-    fn present_artifacts_rejects_unknown_display_modes() {
-        let workspace = NativeToolWorkspace::standalone();
-        for mode in [serde_json::json!("unknown"), serde_json::json!(42)] {
-            assert!(call_present_artifacts(
-                &workspace,
-                &serde_json::json!({
-                    "artifact_ids": ["art_a"], "mode": mode
-                })
-            )
-            .unwrap_err()
-            .contains("mode"));
-        }
     }
 }

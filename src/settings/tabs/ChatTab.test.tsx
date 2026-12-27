@@ -1,7 +1,8 @@
-import { render, screen, within } from '@testing-library/react'
+import { act, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ChatTab } from './ChatTab'
+import { setEnvironmentCapabilities } from '../../api/environmentView'
 
 vi.mock('@tauri-apps/api/path', () => ({
   homeDir: async () => '/home/test',
@@ -14,8 +15,9 @@ const t = i18n.zh
 
 type Props = Parameters<typeof ChatTab>[0]
 /** 回调字段替换成 vi.fn Mock，测试里才能用 mockClear / mock.calls。 */
-type MockedProps = Omit<Props, 'onUpdateChat' | 'onUpdateNativeTools'> & {
+type MockedProps = Omit<Props, 'onUpdateChat' | 'onUpdateChatTools' | 'onUpdateNativeTools'> & {
   onUpdateChat: ReturnType<typeof vi.fn>
+  onUpdateChatTools: ReturnType<typeof vi.fn>
   onUpdateNativeTools: ReturnType<typeof vi.fn>
 }
 
@@ -44,6 +46,7 @@ function renderTab(overrides: Partial<MockedProps> = {}) {
     chatMaxOutputSourceLabel: '来自模型覆盖',
     chatMaxOutputModelLabel: 'p1 / gpt-4o',
     onUpdateChat: vi.fn(),
+    onUpdateChatTools: vi.fn(),
     onUpdateNativeTools: vi.fn(),
     ...overrides,
   }
@@ -58,13 +61,50 @@ function getAgentPromptRestoreButton() {
 }
 
 describe('ChatTab', () => {
-  it('隐藏工具与扩展和 Kivio Chat 设置，保留 Agent 系统提示词', () => {
+  afterEach(() => {
+    setEnvironmentCapabilities({ sessionTier: 'local_admin', hostPhysicalTools: true })
+  })
+
+  it('隐藏工具与扩展和 Kivio Chat 设置，保留 Agent 系统提示词与 Code Mode 排障开关', () => {
     renderTab()
     expect(screen.getByText(t.kivioChatAgentSystemPrompt)).toBeInTheDocument()
     expect(screen.queryByText(t.chatToolsSection)).not.toBeInTheDocument()
     expect(screen.queryByRole('switch', { name: t.toolsOnDemand })).not.toBeInTheDocument()
+    expect(screen.getByRole('switch', { name: t.codeMode })).toHaveAttribute('aria-checked', 'true')
     expect(screen.queryByText(t.kivioChatSection)).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: `${t.promptEdit} ${t.kivioChatSystemPrompt}` })).not.toBeInTheDocument()
+  })
+
+  it('Code Mode 默认开启，切换通过 onUpdateChatTools 写回，并在受限远程会话中禁用', async () => {
+    const props = renderTab()
+    const toggle = screen.getByRole('switch', { name: t.codeMode })
+    expect(toggle).toBeEnabled()
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
+    await userEvent.click(toggle)
+    expect(props.onUpdateChatTools).toHaveBeenCalledWith({ codeMode: false })
+    expect(props.onUpdateChat).not.toHaveBeenCalled()
+    expect(props.onUpdateNativeTools).not.toHaveBeenCalled()
+  })
+
+  it('Code Mode 尊重显式关闭值，且仅允许 local_admin 与 owner_full_device 修改', async () => {
+    setEnvironmentCapabilities({ sessionTier: 'session_basic', hostPhysicalTools: false })
+    const restricted = renderTab({
+      chatTools: { enabled: false, codeMode: false, servers: [], nativeTools: { workingDirectory: '/w' } } as unknown as Props['chatTools'],
+    })
+    const basicToggle = screen.getByRole('switch', { name: t.codeMode })
+    expect(basicToggle).toBeDisabled()
+    expect(basicToggle).toHaveAttribute('aria-checked', 'false')
+    expect(screen.getByText(new RegExp(t.codeModeRestrictedHint))).toBeInTheDocument()
+    await userEvent.click(basicToggle)
+    expect(restricted.onUpdateChatTools).not.toHaveBeenCalled()
+
+    act(() => {
+      setEnvironmentCapabilities({ sessionTier: 'owner_full_device', hostPhysicalTools: false })
+    })
+    const ownerToggle = screen.getByRole('switch', { name: t.codeMode })
+    expect(ownerToggle).toBeEnabled()
+    await userEvent.click(ownerToggle)
+    expect(restricted.onUpdateChatTools).toHaveBeenCalledWith({ codeMode: true })
   })
 
 

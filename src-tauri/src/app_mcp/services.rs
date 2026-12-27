@@ -162,7 +162,13 @@ impl Service {
         args: &Value,
     ) -> Result<ToolOutput, String> {
         let writing = self == Self::GenerateImage;
-        let conversation = workspace_source(app, source, grant, writing)?;
+        let conversation = workspace_source(app, source, grant, writing).or_else(|error| {
+            if !writing {
+                super::workflow_bot_source(app, source, grant).ok_or(error)
+            } else {
+                Err(error)
+            }
+        })?;
         let state = app.state::<AppState>();
         let settings = state.settings_read().clone();
         let tool = self

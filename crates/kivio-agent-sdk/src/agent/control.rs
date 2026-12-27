@@ -29,6 +29,9 @@ pub trait AgentRunControl: Send + Sync {
     fn stop(&self) -> StopAdmission;
     fn submit(&self, kind: InputKind, message: SteeringMessage) -> InputAdmission;
     fn take(&self, kind: InputKind) -> Vec<SteeringMessage>;
+    fn has_pending(&self, _kind: InputKind) -> bool {
+        false
+    }
     fn wait_inactive(&self) -> AgentHostFuture<'_, ()>;
 }
 
@@ -120,6 +123,15 @@ impl AgentRunHandle {
 
     pub fn take_follow_up(&self) -> Vec<SteeringMessage> {
         self.take(InputKind::FollowUp)
+    }
+
+    pub fn has_pending(&self, kind: InputKind) -> bool {
+        let phase = self.phase();
+        if *phase == CorePhase::Finished {
+            false
+        } else {
+            self.control.has_pending(kind)
+        }
     }
 
     pub async fn wait_inactive(&self) {
@@ -219,6 +231,16 @@ mod tests {
                 InputKind::FollowUp => self.follow_up.lock().unwrap(),
             })
         }
+        fn has_pending(&self, kind: InputKind) -> bool {
+            if !self.active() {
+                return false;
+            }
+            !match kind {
+                InputKind::Steer => self.steering.lock().unwrap(),
+                InputKind::FollowUp => self.follow_up.lock().unwrap(),
+            }
+            .is_empty()
+        }
         fn wait_inactive(&self) -> AgentHostFuture<'_, ()> {
             Box::pin(async {
                 let changed = self.changed.notified();
@@ -269,6 +291,8 @@ mod tests {
         tokio::pin!(waiting);
         assert!(futures::poll!(waiting.as_mut()).is_pending());
         assert_eq!(handle.steer(message("accepted")), InputAdmission::Accepted);
+        assert!(handle.has_pending(InputKind::Steer));
+        assert!(!handle.has_pending(InputKind::FollowUp));
         assert_eq!(handle.begin_core(), Ok(()));
         assert_eq!(clone.begin_core(), Err(RunStartError::AlreadyRunning));
 
@@ -276,13 +300,43 @@ mod tests {
 
         assert!(futures::poll!(waiting.as_mut()).is_ready());
         assert!(!clone.active());
+        assert!(!clone.has_pending(InputKind::Steer));
+        assert!(!clone.has_pending(InputKind::FollowUp));
         assert_eq!(clone.begin_core(), Err(RunStartError::Finished));
         assert_eq!(clone.steer(message("late")), InputAdmission::Inactive);
         assert_eq!(clone.follow_up(message("late")), InputAdmission::Inactive);
         assert_eq!(clone.stop(), StopAdmission::Inactive);
         assert!(clone.take_steering().is_empty());
         assert!(control.active());
+        assert!(control.has_pending(InputKind::Steer));
         assert_eq!(control.take(InputKind::Steer), vec![message("accepted")]);
+        assert!(!control.has_pending(InputKind::Steer));
+    }
+
+    #[test]
+    fn default_has_pending_returns_false_without_override() {
+        struct MinimalControl;
+        impl AgentRunControl for MinimalControl {
+            fn active(&self) -> bool {
+                true
+            }
+            fn stop(&self) -> StopAdmission {
+                StopAdmission::Inactive
+            }
+            fn submit(&self, _: InputKind, _: SteeringMessage) -> InputAdmission {
+                InputAdmission::Unsupported
+            }
+            fn take(&self, _: InputKind) -> Vec<SteeringMessage> {
+                Vec::new()
+            }
+            fn wait_inactive(&self) -> AgentHostFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let handle = AgentRunHandle::new(identity(1), Arc::new(MinimalControl));
+        assert!(!handle.has_pending(InputKind::Steer));
+        assert!(!handle.has_pending(InputKind::FollowUp));
     }
 
     #[tokio::test]

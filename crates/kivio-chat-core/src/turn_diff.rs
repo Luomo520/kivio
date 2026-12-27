@@ -173,16 +173,30 @@ pub fn observe_protocol(event: &ChatProtocolEvent) {
     let ChatRunEvent::ToolUpdated { tool } = &envelope.event else {
         return;
     };
-    if matches!(tool.status.as_str(), "error" | "pending") {
+    let is_code_exec = fold_ident(&tool.name) == "codeexec"
+        || tool
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+            == Some("code_exec");
+    if tool.status == "pending" || (tool.status == "error" && !is_code_exec) {
         return;
     }
+    let status = match tool.status.as_str() {
+        "error" => ToolCallStatus::Error,
+        "cancelled" => ToolCallStatus::Cancelled,
+        "skipped" => ToolCallStatus::Skipped,
+        "running" => ToolCallStatus::Running,
+        _ => ToolCallStatus::Success,
+    };
     let record = ToolCallRecord {
         id: tool.id.clone(),
         name: tool.name.clone(),
         source: tool.source.clone(),
         server_id: tool.server_id.clone(),
         arguments: tool.arguments_preview.clone(),
-        status: ToolCallStatus::Success,
+        status,
         result_preview: tool.result_preview.clone(),
         error: tool.error.clone(),
         duration_ms: tool.duration_ms,
@@ -1112,19 +1126,57 @@ fn is_readonly_tool_folded(folded: &str) -> bool {
     )
 }
 
+fn is_code_exec_call(
+    tool: &ToolCallRecord,
+    structured: Option<&serde_json::Map<String, Value>>,
+) -> bool {
+    fold_ident(&tool.name) == "codeexec"
+        || structured
+            .and_then(|obj| obj.get("type"))
+            .and_then(Value::as_str)
+            == Some("code_exec")
+}
+
 fn extract_explicit_tool_paths(
     tool: &ToolCallRecord,
     workdir: &Path,
     repo_root: &Path,
 ) -> ExtractedToolPaths {
     let mut out = ExtractedToolPaths::default();
-    if matches!(tool.status, ToolCallStatus::Error | ToolCallStatus::Pending)
-        || is_kivio_mcp_call(tool)
-    {
+    if is_kivio_mcp_call(tool) {
         return out;
     }
 
     let structured = tool.structured_content.as_ref().and_then(Value::as_object);
+    if is_code_exec_call(tool, structured) {
+        // Inspect `touchedFiles` even on Error / Cancelled because earlier sub-calls inside
+        // the script may already have mutated workspace files before the script aborted.
+        if matches!(
+            tool.status,
+            ToolCallStatus::Pending | ToolCallStatus::Skipped
+        ) {
+            return out;
+        }
+        if let Some(modified) = structured
+            .and_then(|obj| obj.get("touchedFiles"))
+            .and_then(Value::as_object)
+            .and_then(|tf| tf.get("modified"))
+            .and_then(Value::as_array)
+        {
+            for path in modified.iter().filter_map(Value::as_str) {
+                if !path.trim().is_empty() {
+                    out.is_explicit_file_tool = true;
+                    out.push_raw(path, workdir, repo_root);
+                }
+            }
+        }
+        return out;
+    }
+
+    if matches!(tool.status, ToolCallStatus::Error | ToolCallStatus::Pending) {
+        return out;
+    }
+
     if structured_is_noop_or_failed(structured) {
         return out;
     }
@@ -1220,12 +1272,51 @@ pub(crate) fn classify_turn_mutation_scope(
     let mut unbounded = false;
 
     for call in calls {
-        if matches!(call.status, ToolCallStatus::Error | ToolCallStatus::Pending)
-            || is_kivio_mcp_call(call)
-        {
+        if is_kivio_mcp_call(call) {
             continue;
         }
         let structured = call.structured_content.as_ref().and_then(Value::as_object);
+        if is_code_exec_call(call, structured) {
+            if matches!(
+                call.status,
+                ToolCallStatus::Pending | ToolCallStatus::Skipped
+            ) {
+                continue;
+            }
+            let Some(touched) = structured
+                .and_then(|obj| obj.get("touchedFiles"))
+                .and_then(Value::as_object)
+            else {
+                // Early failure before execution (e.g. invalid args) mutated nothing;
+                // a Success record missing `touchedFiles` falls back safely to Unbounded.
+                if matches!(call.status, ToolCallStatus::Success) {
+                    unbounded = true;
+                }
+                continue;
+            };
+            let explicit = extract_explicit_tool_paths(call, workdir, repo_root);
+            let script_unbounded = touched
+                .get("unbounded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if explicit.is_explicit_file_tool {
+                had_file_tools = true;
+                if explicit.repo_paths.is_empty() && !explicit.outside_repo_touched {
+                    unbounded = true;
+                } else {
+                    repo_paths.extend(explicit.repo_paths);
+                    outside_repo_touched |= explicit.outside_repo_touched;
+                }
+            }
+            if script_unbounded {
+                unbounded = true;
+            }
+            continue;
+        }
+
+        if matches!(call.status, ToolCallStatus::Error | ToolCallStatus::Pending) {
+            continue;
+        }
         if structured_is_noop_or_failed(structured) {
             continue;
         }
@@ -3094,5 +3185,114 @@ mod tests {
             "fn v0() {}\n"
         );
         assert!(!repo.path().join("helper.rs").exists());
+    }
+
+    #[test]
+    fn code_exec_touched_files_classified_accurately_across_success_error_and_cancelled() {
+        let repo = init_repo();
+        fs::write(repo.path().join("edited.rs"), "fn v0() {}\n").unwrap();
+        fs::write(repo.path().join("unrelated.rs"), "fn other() {}\n").unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-m", "initial"]);
+
+        // 1. Pure read-only code_exec -> TurnMutationScope::None (no unnecessary diff)
+        let mut readonly = make_tool("code_exec", serde_json::json!({ "code": "return 1" }));
+        readonly.structured_content = Some(serde_json::json!({
+            "type": "code_exec",
+            "touchedFiles": {
+                "read": ["edited.rs", "unrelated.rs"],
+                "modified": [],
+                "unbounded": false
+            }
+        }));
+        assert_eq!(
+            classify_turn_mutation_scope(&[readonly], repo.path(), repo.path()),
+            TurnMutationScope::None
+        );
+
+        // 2. Explicit file edits inside code_exec on Error AND Cancelled -> still scoped Paths & captures real git diff!
+        for status in [
+            ToolCallStatus::Success,
+            ToolCallStatus::Error,
+            ToolCallStatus::Cancelled,
+        ] {
+            let baseline = capture_baseline_sync("conv-ce", repo.path(), false).unwrap();
+            fs::write(
+                repo.path().join("edited.rs"),
+                format!("fn v_{status:?}() {{}}\n"),
+            )
+            .unwrap();
+            fs::write(
+                repo.path().join("unrelated.rs"),
+                format!("fn other_{status:?}() {{}}\n"),
+            )
+            .unwrap();
+
+            let mut ce = make_tool(
+                "code_exec",
+                serde_json::json!({ "code": "await tools.edit(...)" }),
+            );
+            ce.status = status.clone();
+            ce.structured_content = Some(serde_json::json!({
+                "type": "code_exec",
+                "touchedFiles": {
+                    "read": ["unrelated.rs"],
+                    "modified": ["edited.rs"],
+                    "unbounded": false
+                }
+            }));
+
+            let scope = classify_turn_mutation_scope(&[ce], repo.path(), repo.path());
+            assert_eq!(
+                scope,
+                TurnMutationScope::Paths {
+                    repo_paths: HashSet::from(["edited.rs".to_string()]),
+                    outside_repo_touched: false,
+                },
+                "status={status:?}"
+            );
+            let capture = finish_capture_sync(baseline, scope).expect("capture diff");
+            assert_eq!(capture.summary.total_files, 1);
+            assert_eq!(capture.summary.files[0].path, "edited.rs");
+            assert!(!capture.patch.unwrap_or_default().contains("unrelated.rs"));
+        }
+
+        // 3. Unbounded code_exec (e.g. inner bash) on Cancelled/Error/Success -> Unbounded while retaining explicit_repo_paths
+        for status in [
+            ToolCallStatus::Success,
+            ToolCallStatus::Error,
+            ToolCallStatus::Cancelled,
+        ] {
+            let mut ce = make_tool(
+                "code_exec",
+                serde_json::json!({ "code": "await tools.bash(...)" }),
+            );
+            ce.status = status.clone();
+            ce.structured_content = Some(serde_json::json!({
+                "type": "code_exec",
+                "touchedFiles": {
+                    "read": ["edited.rs"],
+                    "modified": ["edited.rs"],
+                    "unbounded": true
+                }
+            }));
+            let scope = classify_turn_mutation_scope(&[ce], repo.path(), repo.path());
+            assert_eq!(
+                scope,
+                TurnMutationScope::Unbounded {
+                    explicit_repo_paths: HashSet::from(["edited.rs".to_string()]),
+                    had_file_tools: true,
+                },
+                "status={status:?}"
+            );
+        }
+
+        // 4. Early-failed code_exec without touchedFiles (e.g. schema/arg error before run) -> None
+        let mut early_err = make_tool("code_exec", serde_json::json!({}));
+        early_err.status = ToolCallStatus::Error;
+        assert_eq!(
+            classify_turn_mutation_scope(&[early_err], repo.path(), repo.path()),
+            TurnMutationScope::None
+        );
     }
 }

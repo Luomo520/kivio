@@ -625,6 +625,7 @@ pub const COMMAND_POLICIES: &[CommandPolicy] = &[
     session_basic("bots_list_templates", true),
     session_basic("bots_create", false),
     session_basic("bots_open_home_chat", false),
+    session_basic("bots_new_home_chat", false),
     session_basic("bots_create_topic_chat", false),
     session_basic("bots_update", false),
     session_basic("bots_reorder", false),
@@ -683,6 +684,7 @@ pub const COMMAND_POLICIES: &[CommandPolicy] = &[
     session_basic("scheduled_task_webhook_status", true),
     // Automations
     session_basic("automation_list", true),
+    session_basic("automation_peer_bots", true),
     session_basic("automation_get", true),
     session_basic("automation_save", false),
     session_basic("automation_delete", false),
@@ -1347,6 +1349,7 @@ pub fn mcp_servers_security_changed(current: &[ChatMcpServer], next: &[ChatMcpSe
 pub fn settings_security_changed(current: &Settings, next: &Settings) -> bool {
     if current.chat_tools.approval_policy != next.chat_tools.approval_policy
         || (!current.chat_tools.enabled && next.chat_tools.enabled)
+        || current.chat_tools.code_mode != next.chat_tools.code_mode
         || current.chat_tools.project_approval_policies != next.chat_tools.project_approval_policies
         || current.chat_tools.permission_rules != next.chat_tools.permission_rules
         || current.chat_tools.native_tools.working_directory.trim()
@@ -2449,6 +2452,30 @@ mod tests {
         let mut approval_changed = base.clone();
         approval_changed.chat_tools.approval_policy = "always_confirm".into();
         assert!(settings_security_changed(&base, &approval_changed));
+
+        // code_mode toggle (both directions) requires OwnerFullDevice / LocalAdmin
+        let mut code_mode_off = base.clone();
+        code_mode_off.chat_tools.code_mode = false;
+        assert!(settings_security_changed(&base, &code_mode_off));
+        assert!(settings_security_changed(&code_mode_off, &base));
+        for weak_tier in [SessionTier::SessionBasic, SessionTier::Scoped] {
+            let err =
+                validate_settings_change(&base, &code_mode_off, weak_tier, &data_root).unwrap_err();
+            assert_eq!(err.code, Some(PolicyErrorCode::RequiresFullDevice));
+            let err =
+                validate_settings_change(&code_mode_off, &base, weak_tier, &data_root).unwrap_err();
+            assert_eq!(err.code, Some(PolicyErrorCode::RequiresFullDevice));
+        }
+        for privileged_tier in [SessionTier::OwnerFullDevice, SessionTier::LocalAdmin] {
+            assert!(
+                validate_settings_change(&base, &code_mode_off, privileged_tier, &data_root)
+                    .is_ok()
+            );
+            assert!(
+                validate_settings_change(&code_mode_off, &base, privileged_tier, &data_root)
+                    .is_ok()
+            );
+        }
 
         let mut enabled_tools_changed = mcp_added.clone();
         enabled_tools_changed.chat_tools.servers[0].enabled_tools = vec!["read_only".into()];

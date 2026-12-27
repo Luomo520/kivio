@@ -307,10 +307,11 @@ pub async fn dispatch_deliveries(app: &AppHandle, deliveries: Vec<PreparedGroupT
                 }
                 let _ = app_c.emit(GROUP_ROOM_CHANGED_EVENT, &d.group_id);
                 let started = std::time::Instant::now();
-                let res = crate::chat::commands::context::chat_compress_context(
+                let res = crate::chat::commands::context::chat_compress_context_with_instructions(
                     app_c.clone(),
                     app_c.state::<AppState>(),
                     d.conversation_id.clone(),
+                    d.compact_instructions.clone(),
                 )
                 .await;
                 let elapsed = started.elapsed().as_millis() as u64;
@@ -511,9 +512,12 @@ pub(crate) async fn on_bot_deleted(app: &AppHandle, bot_id: &str) {
     let Some(bots) = super::try_service(app) else {
         return;
     };
-    if let Ok(retired_convs) = bots.store.remove_bot_from_all_group_rooms(bot_id) {
-        if !retired_convs.is_empty() {
-            retire_seat_conversations(app, &retired_convs).await;
+    if let Ok(cleanup) = bots.store.remove_bot_from_all_group_rooms(bot_id) {
+        if !cleanup.retired_conversations.is_empty() {
+            retire_seat_conversations(app, &cleanup.retired_conversations).await;
+        }
+        for gid in &cleanup.affected_group_ids {
+            emit_group_changed(app, gid);
         }
     }
 }
@@ -566,6 +570,7 @@ pub(super) async fn in_group_peer_send(
         subject,
         body,
         forbid_outside,
+        args.operation_key.as_deref(),
     )?;
     if let Some(gid) = receipt["groupId"].as_str() {
         emit_group_changed(app, gid);
@@ -598,10 +603,19 @@ pub(super) async fn in_group_peer_reply(
         .filter(|s| !s.is_empty())
         .ok_or("reply 需要传入答复正文 body")?;
 
+    let reply_kind = args
+        .kind
+        .as_deref()
+        .or(args.reply_kind.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let (receipt, delivery) = super::service(app).store.commit_in_group_peer_reply(
         caller_conversation_id,
         reply_to,
         body,
+        reply_kind,
+        args.operation_key.as_deref(),
     )?;
     if let Some(gid) = receipt["groupId"].as_str() {
         emit_group_changed(app, gid);
@@ -785,6 +799,7 @@ mod tests {
                 revision: room.revision,
                 message_id: "bgm_host_test_1".into(),
                 text: "@架构师 评估方案并向审查员确认".into(),
+                operation_key: None,
             })
             .unwrap();
         assert_eq!(owner_deliveries.len(), 1);

@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
-import { Check, Copy, KeyRound, Pencil, Plus, ShieldCheck, Trash2, X } from 'lucide-react'
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
+import { AlertTriangle, Check, Copy, KeyRound, Pencil, Plus, ShieldCheck, Trash2, X } from 'lucide-react'
+import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
+import { isRemoteWebSession } from '../../api/remoteBridge'
 import { api, isTauriRuntime } from '../../api/tauri'
 import type { VaultSecretMeta } from '../../api/botContracts'
 import { Button, IconButton } from '../../components/Button'
@@ -24,12 +26,16 @@ export function BotVaultSection({
   botId,
   active,
   lang,
+  usesBuiltinRuntime = true,
 }: {
   botId: string
   active: boolean
   lang: Lang
+  usesBuiltinRuntime?: boolean
 }) {
   const zh = lang === 'zh'
+  const env = useSyncExternalStore(subscribeEnvironmentView, environmentView, environmentView)
+  const isPrimaryLocalHost = env.primaryLocal && !isRemoteWebSession()
   const [secrets, setSecrets] = useState<VaultSecretMeta[]>([])
   const [loading, setLoading] = useState(false)
   const [loadFailed, setLoadFailed] = useState(false)
@@ -43,7 +49,7 @@ export function BotVaultSection({
   const [saving, setSaving] = useState(false)
 
   const reload = useCallback(async () => {
-    if (!isTauriRuntime()) return
+    if (!isTauriRuntime() || !isPrimaryLocalHost) return
     setLoading(true)
     setLoadFailed(false)
     try {
@@ -56,7 +62,7 @@ export function BotVaultSection({
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [isPrimaryLocalHost])
 
   useEffect(() => {
     setFormOpen(false)
@@ -68,7 +74,15 @@ export function BotVaultSection({
   }, [botId])
 
   useEffect(() => {
-    if (!active || !isTauriRuntime()) return
+    if (!usesBuiltinRuntime) {
+      setFormOpen(false)
+      setEditingId(null)
+      setFormError('')
+    }
+  }, [usesBuiltinRuntime])
+
+  useEffect(() => {
+    if (!active || !isTauriRuntime() || !isPrimaryLocalHost) return
     let cancelled = false
     setLoading(true)
     setLoadFailed(false)
@@ -92,7 +106,11 @@ export function BotVaultSection({
     return () => {
       cancelled = true
     }
-  }, [active, botId])
+  }, [active, botId, isPrimaryLocalHost])
+
+  if (!isPrimaryLocalHost) {
+    return null
+  }
 
   const resetForm = () => {
     setFormOpen(false)
@@ -213,30 +231,56 @@ export function BotVaultSection({
         <span className="kv-bot-section-title">
           <KeyRound size={12.5} strokeWidth={1.8} aria-hidden="true" />
           <span>{zh ? '本地安全凭据箱' : 'Local Secret Vault'}</span>
+          <span className="kv-bot-meta-chip">
+            {zh ? '仅内置运行时' : 'Built-in only'}
+          </span>
           {grantedCount > 0 && (
             <span className="kv-bot-meta-chip">
               {zh ? `已授权 ${grantedCount}` : `${grantedCount} granted`}
             </span>
           )}
         </span>
-        <Button size="sm" variant="ghost" onClick={formOpen ? resetForm : openCreateForm}>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={!usesBuiltinRuntime}
+          onClick={formOpen ? resetForm : openCreateForm}
+        >
           {formOpen ? <X size={12} /> : <Plus size={12} />}
           <span>{formOpen ? (zh ? '收起' : 'Close') : zh ? '添加凭据' : 'Add Secret'}</span>
         </Button>
       </div>
 
       <div className="kv-bot-panel-card">
-        <div
-          className="flex items-start gap-2 border-b px-3 py-2 text-[11px] leading-relaxed text-[var(--text-muted)]"
-          style={{ borderColor: 'color-mix(in srgb, var(--text) 6%, transparent)' }}
-        >
-          <ShieldCheck size={13.5} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
-          <span>
-            {zh
-              ? '仅保存在本机 0600 私有文件（不进系统钥匙串）。模型只见环境变量句柄 $KIVIO_SECRET_*，明文永不进入对话且命令回显自动脱敏。'
-              : 'Stored locally with 0600 permissions (no OS keychain). Bots only see $KIVIO_SECRET_* handles; plaintext never enters prompts and is redacted from tool output.'}
-          </span>
-        </div>
+        {!usesBuiltinRuntime ? (
+          <div
+            role="status"
+            className="flex items-start gap-2 border-b px-3 py-2.5 text-[11px] leading-relaxed text-[var(--warning)]"
+            style={{
+              borderColor: 'color-mix(in srgb, var(--text) 6%, transparent)',
+              background: 'color-mix(in srgb, var(--warning) 7%, transparent)',
+            }}
+          >
+            <AlertTriangle size={13.5} className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span>
+              {zh
+                ? '当前 Bot 使用外部 CLI 运行时。Vault 仅对「内置运行时」生效，外部 CLI 进程不会注入 $KIVIO_SECRET_* 明文环境变量，因此此处已禁用编辑与授权。切换回内置运行时即可恢复使用。'
+                : 'This Bot uses an external CLI runtime. Vault applies to the built-in runtime only—external CLI processes never receive $KIVIO_SECRET_* plaintext environment variables, so editing and grants are disabled here.'}
+            </span>
+          </div>
+        ) : (
+          <div
+            className="flex items-start gap-2 border-b px-3 py-2 text-[11px] leading-relaxed text-[var(--text-muted)]"
+            style={{ borderColor: 'color-mix(in srgb, var(--text) 6%, transparent)' }}
+          >
+            <ShieldCheck size={13.5} className="mt-0.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+            <span>
+              {zh
+                ? '仅对「内置运行时」生效，保存在本机 0600 私有文件（不进系统钥匙串）。模型只见环境变量句柄 $KIVIO_SECRET_*，明文永不进入对话且命令回显自动脱敏；外部 CLI 不会注入明文。'
+                : 'Applies to the built-in runtime only. Stored locally with 0600 permissions (no OS keychain). Models only see $KIVIO_SECRET_* handles; plaintext never enters prompts, is redacted from tool output, and is never injected into external CLIs.'}
+            </span>
+          </div>
+        )}
 
         {formOpen && (
           <div
@@ -345,6 +389,7 @@ export function BotVaultSection({
                       <IconButton
                         size="sm"
                         variant="ghost"
+                        disabled={!usesBuiltinRuntime}
                         label={zh ? '编辑凭据' : 'Edit secret'}
                         onClick={() => openEditForm(item)}
                       >
@@ -353,6 +398,7 @@ export function BotVaultSection({
                       <IconButton
                         size="sm"
                         variant="ghost"
+                        disabled={!usesBuiltinRuntime}
                         label={zh ? '删除凭据' : 'Delete secret'}
                         onClick={() => void handleDelete(item)}
                       >
@@ -367,6 +413,7 @@ export function BotVaultSection({
                           ? `授权凭据 ${item.name} 给当前 Bot`
                           : `Grant secret ${item.name} to this Bot`
                       }
+                      disabled={!usesBuiltinRuntime}
                       checked={granted}
                       onChange={(checked) => void handleToggleGrant(item, checked)}
                     />

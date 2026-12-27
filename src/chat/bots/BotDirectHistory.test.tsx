@@ -49,7 +49,6 @@ const chiefBot: BotSummary = {
   tidyUp: { enabled: true, every: 'night', consecutiveFailures: 0 },
   itemsStaleDays: 7,
   itemsSeenEventId: 0,
-  connector: null,
   sortOrder: 0,
   createdAt: 1700000000,
   updatedAt: 1700000100,
@@ -436,5 +435,166 @@ describe('BotDirectHistory & BotChatsPanel', () => {
     act(() => {
       selectEnvironmentView('', true, null)
     })
+  })
+
+  it('supports earlier/later pagination, renders Markdown bodies, and quotes messages back to composer from inside the drawer', async () => {
+    const allRows: BotDirectMessage[] = Array.from({ length: 6 }, (_, idx) =>
+      makeMessage({
+        messageId: `msg_p_${idx + 1}`,
+        threadId: 'msg_p_1',
+        sequence: idx + 1,
+        senderBotId: idx % 2 === 0 ? chiefBot.id : mailBot.id,
+        recipientBotId: idx % 2 === 0 ? mailBot.id : chiefBot.id,
+        subject: idx === 0 ? '周报核对' : '周报核对',
+        body: idx === 2 ? '请核对 **关键指标** 与 `latency_p99`' : `分页记录 ${idx + 1}`,
+      }),
+    )
+
+    vi.mocked(api.botDirectPage).mockImplementation(async (query): Promise<BotDirectMessagePage> => {
+      if (query.limit === 1) {
+        return {
+          messages: allRows.filter((r) => r.messageId === query.messageId),
+          hasEarlier: false,
+          hasLater: false,
+        }
+      }
+      if (query.before !== undefined) {
+        const earlier = allRows.filter((r) => r.sequence < query.before!)
+        return { messages: earlier, hasEarlier: false, hasLater: true }
+      }
+      if (query.after !== undefined) {
+        const later = allRows.filter((r) => r.sequence > query.after!)
+        return { messages: later, hasEarlier: true, hasLater: false }
+      }
+      if (query.messageId === 'msg_p_3') {
+        // Anchored middle page: sequences 3..4, with both earlier (1..2) and later (5..6)
+        return { messages: allRows.slice(2, 4), hasEarlier: true, hasLater: true }
+      }
+      // Initial latest page doesn't include msg_p_3 so anchor query triggers
+      return { messages: allRows.slice(4, 6), hasEarlier: true, hasLater: false }
+    })
+
+    render(
+      <LangContext.Provider value="zh">
+        <BotDirectHistoryProvider botId={chiefBot.id} conversationId="conv_chief_home">
+          <BotDirectHistorySurface>
+            <BotDirectReceipt
+              reference={{
+                messageId: 'msg_p_3',
+                threadId: 'msg_p_1',
+                senderBotId: chiefBot.id,
+                recipientBotId: mailBot.id,
+              }}
+              subject="周报核对"
+            />
+          </BotDirectHistorySurface>
+        </BotDirectHistoryProvider>
+      </LangContext.Provider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '已发消息给 邮件管家' }))
+    const privateChat = await screen.findByRole('region', { name: '首席日常助理 ⇄ 邮件管家' })
+
+    // Markdown bold & inline code render as semantic formatted nodes (not raw `**` / `` ` ``)
+    const boldEl = await within(privateChat).findByText('关键指标')
+    expect(boldEl.closest('strong, [data-streamdown="strong"]')).not.toBeNull()
+    const codeEl = within(privateChat).getByText('latency_p99')
+    expect(codeEl.tagName).toBe('CODE')
+
+    // Load earlier messages (`before: 3`)
+    fireEvent.click(within(privateChat).getByRole('button', { name: '加载更早消息' }))
+    expect(await within(privateChat).findByText('分页记录 1')).toBeVisible()
+    expect(api.botDirectPage).toHaveBeenCalledWith(
+      expect.objectContaining({ before: 3, limit: 25 }),
+    )
+
+    // Load newer messages (`after: 4`)
+    fireEvent.click(within(privateChat).getByRole('button', { name: '加载更新消息' }))
+    expect(await within(privateChat).findByText('分页记录 6')).toBeVisible()
+    expect(api.botDirectPage).toHaveBeenCalledWith(
+      expect.objectContaining({ after: 4, limit: 25 }),
+    )
+
+    // In-drawer quote/reply button writes botDirectReply into composer draft and closes the drawer
+    const quoteButtons = within(privateChat).getAllByRole('button', { name: '引用并回复这条消息' })
+    fireEvent.click(quoteButtons[0])
+    expect(getComposerDraft(draftKey('conv_chief_home'))?.botDirectReply).toEqual({
+      messageId: 'msg_p_1',
+      label: '邮件管家 · 周报核对',
+    })
+    expect(screen.queryByRole('region', { name: '首席日常助理 ⇄ 邮件管家' })).toBeNull()
+  })
+
+  it('preserves manually paginated earlier history when a live direct message arrives while hasLater is true', async () => {
+    const listeners: Array<(id: string) => void> = []
+    vi.mocked(api.onBotDirectMessageChanged).mockImplementation(async (cb) => {
+      listeners.push(cb)
+      return () => {}
+    })
+
+    const allRows: BotDirectMessage[] = Array.from({ length: 6 }, (_, idx) =>
+      makeMessage({
+        messageId: `msg_r7_${idx + 1}`,
+        threadId: 'msg_r7_1',
+        sequence: idx + 1,
+        body: `历史节点 ${idx + 1}`,
+      }),
+    )
+
+    vi.mocked(api.botDirectPage).mockImplementation(async (query): Promise<BotDirectMessagePage> => {
+      if (query.limit === 1) {
+        return {
+          messages: allRows.filter((r) => r.messageId === query.messageId),
+          hasEarlier: false,
+          hasLater: false,
+        }
+      }
+      if (query.before !== undefined) {
+        return {
+          messages: allRows.filter((r) => r.sequence < query.before!),
+          hasEarlier: false,
+          hasLater: true,
+        }
+      }
+      if (query.messageId === 'msg_r7_3') {
+        return { messages: allRows.slice(2, 4), hasEarlier: true, hasLater: true }
+      }
+      return { messages: allRows.slice(4, 6), hasEarlier: true, hasLater: false }
+    })
+
+    render(
+      <LangContext.Provider value="zh">
+        <BotDirectHistoryProvider botId={chiefBot.id} conversationId="conv_chief_home">
+          <BotDirectHistorySurface>
+            <BotDirectReceipt
+              reference={{
+                messageId: 'msg_r7_3',
+                threadId: 'msg_r7_1',
+                senderBotId: chiefBot.id,
+                recipientBotId: mailBot.id,
+              }}
+            />
+          </BotDirectHistorySurface>
+        </BotDirectHistoryProvider>
+      </LangContext.Provider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '已发消息给 邮件管家' }))
+    const privateChat = await screen.findByRole('region', { name: '首席日常助理 ⇄ 邮件管家' })
+    expect(await within(privateChat).findByText('历史节点 3')).toBeVisible()
+
+    // Load earlier page while `hasLater` remains true
+    fireEvent.click(within(privateChat).getByRole('button', { name: '加载更早消息' }))
+    expect(await within(privateChat).findByText('历史节点 1')).toBeVisible()
+
+    // A brand-new message arrives at the tail -> must NOT reset/discard the earlier window!
+    allRows.push(makeMessage({ messageId: 'msg_r7_7', threadId: 'msg_r7_7', sequence: 7, body: '尾部新消息' }))
+    await act(async () => {
+      for (const fn of listeners) fn('msg_r7_7')
+    })
+
+    expect(within(privateChat).getByText('历史节点 1')).toBeVisible()
+    expect(within(privateChat).getByText('历史节点 3')).toBeVisible()
+    expect(within(privateChat).getByRole('button', { name: '加载更新消息' })).toBeVisible()
   })
 })

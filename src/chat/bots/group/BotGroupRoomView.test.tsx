@@ -1,9 +1,16 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../../api/tauri'
 import type { BotGroupRoom, BotGroupTranscriptPage, BotSummary } from '../../../api/botContracts'
+import { chatApi } from '../../api'
+import { resetComposerDraftsForTests } from '../../composerDraft'
+import { createRunInteractionInbox } from '../../runInteractionInbox'
 import { setBotsSnapshotLocal } from '../botsStore'
 import { BotGroupRoomView } from './BotGroupRoomView'
+import {
+  BotGroupInteractionInboxContext,
+  resolveEffectiveBotRuntime,
+} from './useBotGroupSeatLive'
 
 vi.mock('../../../api/tauri', () => ({
   isTauriRuntime: () => true,
@@ -25,12 +32,34 @@ vi.mock('../../../api/tauri', () => ({
     botsOpenHomeChat: vi.fn(),
     chatConfirmToolCall: vi.fn(async () => {}),
     chatRespondSessionConsent: vi.fn(async () => {}),
+    htmlRenderUrl: vi.fn((convId: string, attachmentId: string) => `https://preview.local/${convId}/${attachmentId}`),
+    openHtmlRender: vi.fn(async () => {}),
   },
 }))
 
 vi.mock('../../../api/chatProtocol', () => ({
   subscribeChatProtocol: vi.fn(async () => () => {}),
   syncChatProtocol: vi.fn(async () => undefined),
+}))
+
+vi.mock('../../../api/settingsCache', () => ({
+  getSettingsCached: vi.fn(async () => ({
+    chat: {
+      defaultAgentRuntime: {
+        kind: 'external',
+        externalAgentId: 'codex',
+        externalModel: 'gpt-5',
+      },
+    },
+  })),
+  subscribeSettings: vi.fn(() => () => {}),
+}))
+
+vi.mock('../../api', () => ({
+  chatApi: {
+    getConversation: vi.fn(async () => ({ id: 'conv_bgs_a', messages: [] })),
+    setAgentRuntime: vi.fn(async () => ({})),
+  },
 }))
 
 const BOTS: BotSummary[] = [
@@ -198,9 +227,18 @@ const PAGE: BotGroupTranscriptPage = {
 describe('BotGroupRoomView', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    resetComposerDraftsForTests()
     window.location.hash = '#chat/groups/bgr_room1'
     setBotsSnapshotLocal({ bots: BOTS, groupRooms: [ROOM] })
     vi.mocked(api.botGroupRoomPage).mockResolvedValue(PAGE)
+    vi.mocked(chatApi.getConversation).mockResolvedValue({
+      id: 'conv_bgs_a',
+      messages: [],
+    } as never)
+  })
+
+  afterEach(() => {
+    resetComposerDraftsForTests()
   })
 
   it('renders room messages, quiet NO_REPLY footnote, and 6-hop safety fuse continue button', async () => {
@@ -269,5 +307,199 @@ describe('BotGroupRoomView', () => {
         }),
       )
     })
+  })
+
+  it('surfaces pre-existing pending approvals from shared RunInteractionInbox and resolves followDefault external runtime', async () => {
+    const confirmTool = vi.fn(async () => {})
+    const respondConsent = vi.fn(async () => {})
+    const sharedInbox = createRunInteractionInbox({ confirmTool, respondConsent })
+
+    // Simulate a background approval arriving BEFORE the user opened BotGroupRoomView
+    sharedInbox.observe({ kind: 'runStarted', conversationId: 'conv_bgs_a', runId: 'run_bg_1' })
+    sharedInbox.observe({
+      kind: 'toolRequested',
+      payload: {
+        conversationId: 'conv_bgs_a',
+        runId: 'run_bg_1',
+        messageId: 'msg_bg_1',
+        interactionId: 'int_bg_1',
+        toolCallId: 'tc_bg_1',
+        name: 'bash',
+        source: 'native',
+        argumentsPreview: 'npm test',
+      },
+    })
+
+    render(
+      <BotGroupInteractionInboxContext.Provider value={sharedInbox}>
+        <BotGroupRoomView
+          lang="zh"
+          sidebarCollapsed={false}
+          onExpandSidebar={vi.fn()}
+          onNewConversation={vi.fn()}
+          onSelectConversation={vi.fn()}
+        />
+      </BotGroupInteractionInboxContext.Provider>,
+    )
+
+    expect(await screen.findByText('等待你的确认：')).toBeInTheDocument()
+    expect(screen.getByText('npm test')).toBeInTheDocument()
+
+    // `followDefault` resolves to the global external CLI runtime instead of hardcoded builtin
+    expect(
+      resolveEffectiveBotRuntime(BOTS[0], {
+        kind: 'external',
+        externalAgentId: 'codex',
+        externalModel: 'gpt-5',
+      }),
+    ).toEqual({
+      kind: 'external',
+      externalAgentId: 'codex',
+      externalModel: 'gpt-5',
+    })
+  })
+
+  it('renders persisted settled tool trace and html_render view from seat conversation', async () => {
+    vi.mocked(chatApi.getConversation).mockImplementation(async (convId) => {
+      if (convId === 'conv_bgs_a') {
+        return {
+          id: 'conv_bgs_a',
+          messages: [
+            { id: 'bgt_op_1', role: 'user', content: 'prompt', timestamp: 2000 },
+            {
+              id: 'asst_1',
+              role: 'assistant',
+              content: '建议将群消息与成员席位回合拆表存储，请方团帮忙审查索引。',
+              reasoning: '先检查表结构再绘制索引示意图。',
+              timestamp: 2001,
+              tool_calls: [
+                {
+                  id: 'tc_read_1',
+                  name: 'read_file',
+                  status: 'completed',
+                  arguments: '{"path":"group_rooms.rs"}',
+                },
+                {
+                  id: 'tc_html_1',
+                  name: 'html_render',
+                  status: 'completed',
+                  structured_content: {
+                    type: 'html_render',
+                    attachmentId: 'htmlrender-test-1.html',
+                    title: '群聊架构图',
+                    height: 360,
+                  },
+                },
+              ],
+            },
+          ],
+        } as never
+      }
+      return { id: convId, messages: [] } as never
+    })
+
+    render(
+      <BotGroupRoomView
+        lang="zh"
+        sidebarCollapsed={false}
+        onExpandSidebar={vi.fn()}
+        onNewConversation={vi.fn()}
+        onSelectConversation={vi.fn()}
+      />,
+    )
+
+    expect(await screen.findByText('大家一起评估一下新的群聊存储结构')).toBeInTheDocument()
+    // Persisted tool trace toggle appears even though turn is already completed
+    const traceBtn = await screen.findByRole('button', { name: /思考过程 · 1 项工具调用/ })
+    fireEvent.click(traceBtn)
+    expect(await screen.findByText('先检查表结构再绘制索引示意图。')).toBeInTheDocument()
+    // Persisted html_render iframe is rendered inline
+    expect(await screen.findByTitle('群聊架构图')).toBeInTheDocument()
+  })
+
+  it('isolates drafts per group/thread via composerDraft and ignores IME composition Enter on @mention popup', async () => {
+    const { rerender } = render(
+      <BotGroupRoomView
+        lang="zh"
+        sidebarCollapsed={false}
+        onExpandSidebar={vi.fn()}
+        onNewConversation={vi.fn()}
+        onSelectConversation={vi.fn()}
+      />,
+    )
+
+    await screen.findByText('大家一起评估一下新的群聊存储结构')
+    const textarea = screen.getByPlaceholderText(/在「架构与审查群」发消息/) as HTMLTextAreaElement
+
+    // Typing `@方` opens mention popup; IME composing Enter MUST NOT insert mention or send!
+    fireEvent.change(textarea, { target: { value: '@方', selectionStart: 2 } })
+    expect(screen.getByRole('listbox')).toBeInTheDocument()
+    const imeEvent = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    Object.defineProperty(imeEvent, 'isComposing', { value: true })
+    textarea.dispatchEvent(imeEvent)
+    expect(textarea.value).toBe('@方')
+    expect(api.botGroupRoomSend).not.toHaveBeenCalled()
+
+    // Draft in main room is isolated from sub-thread `bgt_sub1`
+    fireEvent.change(textarea, { target: { value: '主房间草稿', selectionStart: 5 } })
+    window.location.hash = '#chat/groups/bgr_room1/bgt_sub1'
+    fireEvent(window, new HashChangeEvent('hashchange'))
+    await waitFor(() => {
+      expect(textarea.value).toBe('')
+    })
+    fireEvent.change(textarea, { target: { value: '子话题草稿', selectionStart: 5 } })
+
+    // Switching back to main room restores main room draft
+    window.location.hash = '#chat/groups/bgr_room1'
+    fireEvent(window, new HashChangeEvent('hashchange'))
+    await waitFor(() => {
+      expect(textarea.value).toBe('主房间草稿')
+    })
+
+    // Removing the active group from snapshot navigates away cleanly instead of keeping a zombie page
+    setBotsSnapshotLocal({ bots: BOTS, groupRooms: [] })
+    rerender(
+      <BotGroupRoomView
+        lang="zh"
+        sidebarCollapsed={false}
+        onExpandSidebar={vi.fn()}
+        onNewConversation={vi.fn()}
+        onSelectConversation={vi.fn()}
+      />,
+    )
+    await waitFor(() => {
+      expect(window.location.hash).toBe('#chat')
+    })
+  })
+
+  it('uses scanGroupMentions for inline bubble highlights so emails, quotes, and code spans are never highlighted', async () => {
+    const sampleText = '联系 foo@momo.com 或 "@方团" 以及 `@墨墨`，真正点名 @方团 请看下'
+    vi.mocked(api.botGroupRoomPage).mockResolvedValue({
+      room: ROOM,
+      hasEarlier: false,
+      messages: [
+        {
+          ...PAGE.messages[0],
+          id: 'bgm_inline_highlight',
+          text: sampleText,
+          turns: [],
+        },
+      ],
+    })
+
+    const { container } = render(
+      <BotGroupRoomView
+        lang="zh"
+        sidebarCollapsed={false}
+        onExpandSidebar={vi.fn()}
+        onNewConversation={vi.fn()}
+        onSelectConversation={vi.fn()}
+      />,
+    )
+
+    await screen.findByText(/真正点名/)
+    const badges = container.querySelectorAll('.kv-group-inline-mention')
+    expect(badges).toHaveLength(1)
+    expect(badges[0].textContent).toBe('@方团')
   })
 })

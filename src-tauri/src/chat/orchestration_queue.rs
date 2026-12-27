@@ -23,6 +23,7 @@ const MAX_PENDING_PER_THREAD: usize = 16;
 const MAX_HISTORY_PER_THREAD: usize = 32;
 const MAX_RECORDS: usize = 512;
 const MAX_TEXT_BYTES: usize = 16 * 1024;
+pub(crate) const PEER_SUBMISSION_MAX_BYTES: usize = 96 * 1024;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024;
 const MAX_ERROR_BYTES: usize = 2048;
 const MAX_REQUEST_ID_BYTES: usize = 128;
@@ -2057,7 +2058,7 @@ impl OrchestrationQueue {
     // and its answer. Never widen the limit for user-supplied request IDs.
     pub(crate) fn validate_peer_submission(text: &str, message_id: &str) -> Result<(), String> {
         if crate::bots::remote::is_remote_message(message_id) {
-            validate_text_limit(text, 96 * 1024)
+            validate_text_limit(text, PEER_SUBMISSION_MAX_BYTES)
         } else {
             validate_text(text)
         }
@@ -2959,7 +2960,9 @@ impl OrchestrationQueue {
             Ok(conv) => conv,
             Err(err) => {
                 let ids: Vec<String> = initial_due.iter().map(|j| j.id.clone()).collect();
-                let _ = self.settle_notice_batch(parent, &ids, None);
+                if let Ok(settled) = self.settle_notice_batch_with_settled(parent, &ids, None) {
+                    notify_settled_delegations(app, &settled);
+                }
                 return Err(err);
             }
         };
@@ -2976,7 +2979,9 @@ impl OrchestrationQueue {
             }
         }
         if !invalid_ids.is_empty() {
-            let _ = self.settle_notice_batch(parent, &invalid_ids, None);
+            if let Ok(settled) = self.settle_notice_batch_with_settled(parent, &invalid_ids, None) {
+                notify_settled_delegations(app, &settled);
+            }
         }
         if eligible_initial.is_empty() {
             return Ok(());
@@ -2990,7 +2995,8 @@ impl OrchestrationQueue {
             if try_confirmed_mailbox_steer(app, parent, &steer_wake_id, &steer_prompt).await {
                 let steered_ids: Vec<String> =
                     eligible_initial.iter().map(|j| j.id.clone()).collect();
-                self.settle_notice_batch(parent, &steered_ids, None)?;
+                let settled = self.settle_notice_batch_with_settled(parent, &steered_ids, None)?;
+                notify_settled_delegations(app, &settled);
                 return Ok(());
             }
         }
@@ -3020,7 +3026,11 @@ impl OrchestrationQueue {
                     }
                 }
                 if !rejected.is_empty() {
-                    let _ = self.settle_notice_batch(parent, &rejected, None);
+                    if let Ok(settled) =
+                        self.settle_notice_batch_with_settled(parent, &rejected, None)
+                    {
+                        notify_settled_delegations(app, &settled);
+                    }
                 }
                 if valid.is_empty() {
                     return Ok(None);
@@ -3090,11 +3100,13 @@ impl OrchestrationQueue {
         if ids.is_empty() {
             return Ok(());
         }
-        self.settle_notice_batch(
+        let settled = self.settle_notice_batch_with_settled(
             parent,
             &ids,
             result.map(|(_, outcome)| outcome).or(recovered),
-        )
+        )?;
+        notify_settled_delegations(app, &settled);
+        Ok(())
     }
 
     fn abort_notice_batch(&self, owner: &str, ids: &[String]) -> Result<(), String> {
@@ -3169,18 +3181,30 @@ impl OrchestrationQueue {
         })
     }
 
+    #[cfg(test)]
     fn settle_notice_batch(
         &self,
         owner: &str,
         ids: &[String],
         outcome: Option<AutomationTurnOutcome>,
     ) -> Result<(), String> {
+        self.settle_notice_batch_with_settled(owner, ids, outcome)
+            .map(|_| ())
+    }
+
+    fn settle_notice_batch_with_settled(
+        &self,
+        owner: &str,
+        ids: &[String],
+        outcome: Option<AutomationTurnOutcome>,
+    ) -> Result<Vec<SettledDelegation>, String> {
         if ids.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut state = self.state.lock().unwrap();
         self.commit(&mut state, |snapshot| {
             let mut parent_tasks: Vec<(String, bool)> = Vec::new();
+            let mut newly_settled = Vec::new();
             for id in ids {
                 let Ok((thread, index)) = snapshot.message_location(owner, id) else {
                     continue;
@@ -3226,8 +3250,14 @@ impl OrchestrationQueue {
                             Some("The task completion turn stopped".into()),
                         ),
                     }
+                    if !waiting {
+                        if let Some(settled) = SettledDelegation::from_message(parent) {
+                            newly_settled.push(settled);
+                        }
+                    }
                 }
             }
+            newly_settled
         })
     }
 
@@ -3313,6 +3343,7 @@ impl OrchestrationQueue {
             }
             let mut rejected_direct = None;
             let mut rejected_group_op = None;
+            let mut rejected_delegation_id = None;
             let sent = send_automation_with_inputs(
                 app,
                 thread,
@@ -3332,6 +3363,8 @@ impl OrchestrationQueue {
                             rejected_direct = Some(id.clone());
                         } else if crate::bots::group_mentions::is_bot_group_operation_id(&id) {
                             rejected_group_op = Some(id.clone());
+                        } else {
+                            rejected_delegation_id = Some(id.clone());
                         }
                     }
                     self.claim_for_reservation(
@@ -3367,13 +3400,33 @@ impl OrchestrationQueue {
                 } else {
                     None
                 };
-                self.finish_turn(thread, &id, outcome)?;
+                let settled = self.finish_turn_settled(thread, &id, outcome)?;
+                if let Some(settled) = settled {
+                    notify_settled_delegations(app, &[settled]);
+                }
                 crate::bots::peer::notify_queue_settled(app, &id);
             } else if let Some(id) = rejected_direct {
                 let _admission = crate::bots::direct::admission_lock(app).await;
                 crate::bots::direct::finish_round(app, &id);
             } else if let Some(id) = rejected_group_op {
                 crate::bots::groups::on_queue_settled(app, &id);
+            } else if let Some(id) = rejected_delegation_id {
+                let settled = {
+                    let state = self.state.lock().unwrap();
+                    state
+                        .snapshot
+                        .threads
+                        .get(thread)
+                        .and_then(|q| {
+                            q.messages
+                                .iter()
+                                .find(|m| m.id == id && m.status == QueueStatus::Failed)
+                        })
+                        .and_then(SettledDelegation::from_message)
+                };
+                if let Some(settled) = settled {
+                    notify_settled_delegations(app, &[settled]);
+                }
             }
             self.wake_parents(app);
         }
@@ -3604,21 +3657,99 @@ impl OrchestrationQueue {
         })
     }
 
+    /// Resolves all item-linkable references associated with a delegation task or child thread:
+    /// the given `delegation_ref`, its `thread_id`, and all historical delegation task IDs on
+    /// that same child thread (deduplicated, deterministic order).
+    pub(crate) fn delegation_refs_for_task(&self, delegation_ref: &str) -> Vec<String> {
+        let target = delegation_ref.trim();
+        if target.is_empty() {
+            return Vec::new();
+        }
+        let mut refs = Vec::new();
+        let mut push_unique = |value: &str| {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() && !refs.iter().any(|existing: &String| existing == trimmed) {
+                refs.push(trimmed.to_string());
+            }
+        };
+        push_unique(target);
+        let state = self.state.lock().unwrap();
+        let thread_id = if state.snapshot.threads.contains_key(target) {
+            Some(target.to_string())
+        } else {
+            state.snapshot.threads.iter().find_map(|(tid, queue)| {
+                queue
+                    .messages
+                    .iter()
+                    .any(|m| m.id == target)
+                    .then(|| tid.clone())
+            })
+        };
+        if let Some(tid) = thread_id {
+            push_unique(&tid);
+            if let Some(queue) = state.snapshot.threads.get(&tid) {
+                for msg in &queue.messages {
+                    if msg.is_delegation() {
+                        push_unique(&msg.id);
+                    }
+                }
+            }
+        }
+        refs
+    }
+
+    /// Returns `true` if `owner_conversation_id` has any pending queued/running messages in its
+    /// own queue, or any unsettled delegated child tasks / undelivered completion notices owned
+    /// by it.
+    pub(crate) fn has_active_work_for_owner(&self, owner_conversation_id: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        if state
+            .snapshot
+            .threads
+            .get(owner_conversation_id)
+            .is_some_and(|q| q.messages.iter().any(|m| m.status.is_pending()))
+        {
+            return true;
+        }
+        state
+            .snapshot
+            .threads
+            .values()
+            .flat_map(|q| &q.messages)
+            .any(|m| {
+                m.owner == owner_conversation_id
+                    && (m.status.is_pending()
+                        || state.snapshot.waiting_for_children(m)
+                        || m.wake_grant.is_some()
+                        || m.delivering_notice)
+            })
+    }
+
+    #[cfg(test)]
     fn finish_turn(
         &self,
         thread: &str,
         id: &str,
         outcome: AutomationTurnOutcome,
     ) -> Result<(), String> {
+        self.finish_turn_settled(thread, id, outcome).map(|_| ())
+    }
+
+    fn finish_turn_settled(
+        &self,
+        thread: &str,
+        id: &str,
+        outcome: AutomationTurnOutcome,
+    ) -> Result<Option<SettledDelegation>, String> {
         let mut state = self.state.lock().unwrap();
         let Some(queue) = state.snapshot.threads.get(thread) else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(index) = queue.messages.iter().position(|message| message.id == id) else {
             return Err("The running message could not be found".into());
         };
         if queue.messages[index].status == QueueStatus::Cancelled {
-            return Ok(());
+            return Ok(None);
         }
         if queue.messages[index].status != QueueStatus::Running {
             return Err("The message was not running".into());
@@ -3639,6 +3770,11 @@ impl OrchestrationQueue {
                 }
             }
             let settled_now = !snapshot.threads[thread].messages[index].status.is_pending();
+            let settled_delegation = if settled_now && !waiting {
+                SettledDelegation::from_message(&snapshot.threads[thread].messages[index])
+            } else {
+                None
+            };
             if settled_now {
                 for qwake in snapshot.threads.values_mut().flat_map(|q| &mut q.messages) {
                     if qwake.status == QueueStatus::Queued
@@ -3650,6 +3786,7 @@ impl OrchestrationQueue {
                     }
                 }
             }
+            settled_delegation
         });
         if let Err(error) = &saved {
             state.snapshot.threads.get_mut(thread).unwrap().messages[index].finish(
@@ -3658,6 +3795,63 @@ impl OrchestrationQueue {
             );
         }
         saved
+    }
+}
+
+struct SettledDelegation {
+    task_id: String,
+    status: &'static str,
+    summary: Option<String>,
+}
+
+impl SettledDelegation {
+    fn from_message(message: &QueuedMessage) -> Option<Self> {
+        if !message.is_delegation() {
+            return None;
+        }
+        let status = match message.status {
+            QueueStatus::Completed => "completed",
+            QueueStatus::Failed => "failed",
+            QueueStatus::Cancelled => "cancelled",
+            QueueStatus::Interrupted => "interrupted",
+            _ => return None,
+        };
+        let raw_summary = match message.status {
+            QueueStatus::Failed | QueueStatus::Interrupted | QueueStatus::Cancelled => {
+                message.error.as_deref().or(message.response.as_deref())
+            }
+            QueueStatus::Completed => message.response.as_deref(),
+            _ => None,
+        };
+        let summary = raw_summary.and_then(|text| {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mut chars = trimmed.chars();
+            let head: String = chars.by_ref().take(400).collect();
+            if chars.next().is_some() {
+                Some(format!("{head}…"))
+            } else {
+                Some(head)
+            }
+        });
+        Some(Self {
+            task_id: message.id.clone(),
+            status,
+            summary,
+        })
+    }
+}
+
+fn notify_settled_delegations(app: &AppHandle, settled: &[SettledDelegation]) {
+    for item in settled {
+        crate::bots::items::on_delegation_settled(
+            app,
+            &item.task_id,
+            item.status,
+            item.summary.as_deref(),
+        );
     }
 }
 
@@ -5762,6 +5956,189 @@ pub(crate) mod tests {
         app_state
             .chat_runtime()
             .finish_reply_generation(&admitted.id, &child_run_id, child_gen);
+    }
+
+    #[test]
+    fn finish_turn_settled_reports_terminal_delegations_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+        queue.register_thread("parent", "child_ok").unwrap();
+        queue.register_thread("parent", "child_fail").unwrap();
+        queue.register_thread("parent", "child_plain").unwrap();
+
+        let (delegated_ok, _) = queue
+            .save_with_inputs(
+                "parent",
+                "child_ok",
+                "Inspect repo",
+                None,
+                None,
+                QueueStatus::Queued,
+                true,
+                Some("grant".into()),
+                Some("{}".into()),
+                Default::default(),
+            )
+            .unwrap();
+        queue
+            .claim_for_reservation("child_ok", Some(&delegated_ok.id), Ok(()), None, None)
+            .unwrap();
+        let settled_ok = queue
+            .finish_turn_settled(
+                "child_ok",
+                &delegated_ok.id,
+                AutomationTurnOutcome::Completed("Fixed root cause".into()),
+            )
+            .unwrap()
+            .expect("completed delegation should report settlement");
+        assert_eq!(settled_ok.task_id, delegated_ok.id);
+        assert_eq!(settled_ok.status, "completed");
+        assert_eq!(settled_ok.summary.as_deref(), Some("Fixed root cause"));
+
+        let (delegated_fail, _) = queue
+            .save_with_inputs(
+                "parent",
+                "child_fail",
+                "Run tests",
+                None,
+                None,
+                QueueStatus::Queued,
+                true,
+                Some("grant".into()),
+                Some("{}".into()),
+                Default::default(),
+            )
+            .unwrap();
+        queue
+            .claim_for_reservation("child_fail", Some(&delegated_fail.id), Ok(()), None, None)
+            .unwrap();
+        let settled_fail = queue
+            .finish_turn_settled(
+                "child_fail",
+                &delegated_fail.id,
+                AutomationTurnOutcome::Failed("compile error".into()),
+            )
+            .unwrap()
+            .expect("failed delegation should report settlement");
+        assert_eq!(settled_fail.task_id, delegated_fail.id);
+        assert_eq!(settled_fail.status, "failed");
+        assert_eq!(settled_fail.summary.as_deref(), Some("compile error"));
+
+        let (plain_msg, _) = queue
+            .save_with_inputs(
+                "parent",
+                "child_plain",
+                "Ordinary ping",
+                None,
+                None,
+                QueueStatus::Queued,
+                false,
+                None,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        queue
+            .claim_for_reservation("child_plain", Some(&plain_msg.id), Ok(()), None, None)
+            .unwrap();
+        assert!(queue
+            .finish_turn_settled(
+                "child_plain",
+                &plain_msg.id,
+                AutomationTurnOutcome::Completed("pong".into()),
+            )
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn delegation_refs_cover_followup_turns_and_claim_rejection_settles_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = OrchestrationQueue::load(dir.path()).unwrap();
+        queue
+            .register_thread("parent_home", "child_thread_1")
+            .unwrap();
+
+        let (turn1, _) = queue
+            .save_with_inputs(
+                "parent_home",
+                "child_thread_1",
+                "First pass",
+                None,
+                None,
+                QueueStatus::Queued,
+                true,
+                Some("grant_1".into()),
+                Some("{}".into()),
+                Default::default(),
+            )
+            .unwrap();
+        assert!(queue.has_active_work_for_owner("parent_home"));
+        queue
+            .claim_for_reservation("child_thread_1", Some(&turn1.id), Ok(()), None, None)
+            .unwrap();
+        queue
+            .finish_turn_settled(
+                "child_thread_1",
+                &turn1.id,
+                AutomationTurnOutcome::Completed("Done 1".into()),
+            )
+            .unwrap();
+        // Still active until completion wake is acknowledged/delivered.
+        assert!(queue.has_active_work_for_owner("parent_home"));
+        queue.acknowledge("parent_home", &turn1.id).unwrap();
+        assert!(!queue.has_active_work_for_owner("parent_home"));
+
+        // Follow-up delegation on the same thread (like `kivio_thread_send`) fails at claim time.
+        let (turn2, _) = queue
+            .save_with_inputs(
+                "parent_home",
+                "child_thread_1",
+                "Follow-up pass",
+                None,
+                None,
+                QueueStatus::Queued,
+                true,
+                Some("grant_2".into()),
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        assert!(queue.has_active_work_for_owner("parent_home"));
+        let claimed = queue
+            .claim_for_reservation(
+                "child_thread_1",
+                Some(&turn2.id),
+                Err("target archived".into()),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(claimed.is_none());
+
+        let settled = {
+            let state = queue.state.lock().unwrap();
+            state
+                .snapshot
+                .threads
+                .get("child_thread_1")
+                .and_then(|q| q.messages.iter().find(|m| m.id == turn2.id))
+                .and_then(SettledDelegation::from_message)
+        }
+        .expect("rejected delegation must produce a failed settlement");
+        assert_eq!(settled.task_id, turn2.id);
+        assert_eq!(settled.status, "failed");
+        assert_eq!(settled.summary.as_deref(), Some("target archived"));
+
+        let refs = queue.delegation_refs_for_task(&turn2.id);
+        assert!(refs.contains(&turn2.id));
+        assert!(refs.contains(&"child_thread_1".to_string()));
+        assert!(refs.contains(&turn1.id));
+
+        let refs_by_thread = queue.delegation_refs_for_task("child_thread_1");
+        assert!(refs_by_thread.contains(&"child_thread_1".to_string()));
+        assert!(refs_by_thread.contains(&turn1.id));
+        assert!(refs_by_thread.contains(&turn2.id));
     }
 }
 

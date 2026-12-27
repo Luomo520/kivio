@@ -608,6 +608,48 @@ fn lint_node_data(issues: &mut Vec<ValidationIssue>, automation: &Automation, no
                     format!("bot.mode must be inline or handoff (got '{mode}')"),
                 ));
             }
+            if let Some(fmt) = bot
+                .get("outputFormat")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if fmt != "text" && fmt != "json" {
+                    issues.push(ValidationIssue::error(
+                        id.clone(),
+                        format!("bot.outputFormat must be text or json (got '{fmt}')"),
+                    ));
+                }
+            }
+            if mode == "inline"
+                && bot
+                    .get("outputFormat")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some("json")
+            {
+                if let Some(schema_raw) = bot
+                    .get("outputSchema")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if schema_raw.len() > 8 * 1024 {
+                        issues.push(ValidationIssue::error(
+                            id.clone(),
+                            "bot.outputSchema exceeds 8 KiB limit",
+                        ));
+                    } else {
+                        match serde_json::from_str::<Value>(schema_raw) {
+                            Ok(Value::Object(_)) => {}
+                            _ => issues.push(ValidationIssue::error(
+                                id.clone(),
+                                "bot.outputSchema must be a valid JSON object",
+                            )),
+                        }
+                    }
+                }
+            }
             let prompt = bot
                 .get("prompt")
                 .and_then(Value::as_str)

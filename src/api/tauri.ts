@@ -783,6 +783,7 @@ export type ChatHookPayload = {
 
 export type ChatToolsConfig = {
   toolsOnDemand?: boolean
+  codeMode?: boolean
   lspServers?: { command: string; args: string[]; languageId: string; extensions: string[] }[]
   enabled: boolean
   servers: ChatMcpServer[]
@@ -2251,6 +2252,8 @@ export const api = {
 
   /** 扩展 → 自动化。图存在 `{app_data}/automations/`，传输类型归 `src/api/automationContracts.ts`。 */
   automationList: () => invokeEntity<AutomationMeta[]>('automation_list'),
+  automationPeerBots: () =>
+    invokeEntity<import('./automationContracts').AutomationPeerBotsSnapshot>('automation_peer_bots'),
   automationGet: (id: string) => invokeEntity<Automation>('automation_get', { id }),
   automationSave: (automation: Automation) =>
     invokeEntity<Automation>('automation_save', { automation }),
@@ -3028,6 +3031,8 @@ export const api = {
   botsCreate: (input: BotCreateInput) => invokeEntity<BotCreatedResult>('bots_create', { input }),
   botsOpenHomeChat: (botId: string) =>
     invokeEntity<{ conversation: BotConversationRef }>('bots_open_home_chat', { botId }),
+  botsNewHomeChat: (botId: string) =>
+    invokeEntity<{ conversation: BotConversationRef }>('bots_new_home_chat', { botId }),
   botsCreateTopicChat: (botId: string, title?: string) =>
     invokeEntity<{ conversation: BotConversationRef }>('bots_create_topic_chat', { botId, title }),
   botsUpdate: (botId: string, patch: BotUpdateInput) =>

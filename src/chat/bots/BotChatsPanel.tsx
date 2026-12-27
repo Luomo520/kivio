@@ -1,16 +1,17 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { House, MessageSquare, MessagesSquare, Plus } from 'lucide-react'
+import { Archive, House, MessageSquare, MessageSquarePlus, MessagesSquare, Plus, Trash2 } from 'lucide-react'
 import { api, isTauriRuntime } from '../../api/tauri'
 import type { BotDirectContact } from '../../api/botContracts'
-import { Button } from '../../components/Button'
+import { Button, IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
+import { confirmDialog } from '../../components/dialogQueue'
 import type { Lang } from '../../components/i18n'
 import { chatApi } from '../api'
 import { displayConversationTitle } from '../conversationTitle'
 import { useTauriEvent } from '../hooks/useTauriEvent'
 import type { ConversationListItem } from '../types'
 import { BotAvatar } from './BotAvatar'
-import { botErrorMessage, findBotById } from './botsStore'
+import { botErrorMessage, findBotById, refreshBotsSnapshot } from './botsStore'
 import { BotDirectHistoryContext } from './botDirectHistoryContext'
 import {
   isRemotePeerBotId,
@@ -37,15 +38,29 @@ export function BotChatsPanel({
   const bot = useMemo(() => findBotById(bots, botId), [bots, botId])
   const [conversations, setConversations] = useState<ConversationListItem[]>([])
   const [creating, setCreating] = useState(false)
+  const [rotatingHome, setRotatingHome] = useState(false)
+  const [busyTopicId, setBusyTopicId] = useState<string | null>(null)
   const history = useContext(BotDirectHistoryContext)
   const [contacts, setContacts] = useState<BotDirectContact[]>([])
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   const contactQuery = useRef(0)
+  const listQuery = useRef(0)
   const reloadContacts = useCallback(() => {
     if (!active || !botId || !isTauriRuntime()) return
     const revision = ++contactQuery.current
     void api.botDirectContacts(botId).then(rows => {
-      if (revision === contactQuery.current) setContacts(rows)
-    }).catch(() => {})
+      if (mountedRef.current && revision === contactQuery.current) setContacts(rows)
+    }).catch((err) => {
+      if (mountedRef.current && revision === contactQuery.current) {
+        notifyError(botErrorMessage(err))
+      }
+    })
   }, [active, botId])
   useEffect(() => {
     if (!active || !botId || !isTauriRuntime()) return
@@ -55,15 +70,26 @@ export function BotChatsPanel({
       if (disposed) { dispose(); return }
       cleanup = dispose
       reloadContacts()
-    }).catch(() => { if (!disposed) reloadContacts() })
+    }).catch((err) => {
+      if (!disposed) {
+        notifyError(botErrorMessage(err))
+        reloadContacts()
+      }
+    })
     return () => { disposed = true; contactQuery.current += 1; cleanup?.() }
   }, [active, botId, reloadContacts])
 
   const reload = useCallback(async () => {
+    const seq = ++listQuery.current
     try {
-      setConversations(await chatApi.getBotConversations(botId))
-    } catch {
-      // 忽略静默列表读取异常
+      const list = await chatApi.getBotConversations(botId)
+      if (mountedRef.current && seq === listQuery.current) {
+        setConversations(list)
+      }
+    } catch (err) {
+      if (mountedRef.current && seq === listQuery.current) {
+        notifyError(botErrorMessage(err))
+      }
     }
   }, [botId])
 
@@ -110,6 +136,72 @@ export function BotChatsPanel({
     }
   }
 
+  const handleRotateHomeChat = async () => {
+    if (!bot || rotatingHome) return
+    const confirmed = await confirmDialog({
+      title: zh ? '开启新主对话' : 'Start New Home Chat',
+      message: zh
+        ? `确定为「${bot.name}」开启全新的主对话吗？旧主对话会归档保留在历史中（不会删除）；Bot 的灵魂（SOUL.md）、长期记忆（MEMORY.md）、事项看板及绑定旧主对话的定时任务都会完整保留并自动迁移到新主对话。`
+        : `Start a fresh Home Chat for "${bot.name}"? The current Home Chat will be archived in history (not deleted). Soul (SOUL.md), Memory (MEMORY.md), Items, and scheduled tasks bound to the old Home Chat will be preserved and rebound automatically.`,
+      confirmLabel: zh ? '开启新主对话' : 'Start New Chat',
+      cancelLabel: zh ? '取消' : 'Cancel',
+    })
+    if (!confirmed) return
+    setRotatingHome(true)
+    try {
+      const created = await api.botsNewHomeChat(bot.id)
+      await Promise.all([reload(), refreshBotsSnapshot()])
+      onOpenConversation?.(created.conversation.id)
+    } catch (err) {
+      notifyError(botErrorMessage(err))
+    } finally {
+      setRotatingHome(false)
+    }
+  }
+
+  const handleArchiveTopic = async (conv: ConversationListItem) => {
+    if (busyTopicId) return
+    setBusyTopicId(conv.id)
+    try {
+      await chatApi.updateConversation(conv.id, { archived: true })
+      await reload()
+      if (currentConversationId === conv.id) {
+        await handleOpenHome()
+      }
+    } catch (err) {
+      notifyError(botErrorMessage(err))
+    } finally {
+      setBusyTopicId(null)
+    }
+  }
+
+  const handleDeleteTopic = async (conv: ConversationListItem) => {
+    if (busyTopicId) return
+    const title = displayConversationTitle(conv.title, conv.preview) || (zh ? '新对话' : 'New chat')
+    const confirmed = await confirmDialog({
+      title: zh ? '删除子话题' : 'Delete Topic',
+      message: zh
+        ? `确定永久删除子话题「${title}」吗？此操作无法撤销，但不会影响 Bot 的灵魂、长期记忆与其他对话。`
+        : `Permanently delete topic "${title}"? This cannot be undone, while Soul, Memory, and other chats stay intact.`,
+      confirmLabel: zh ? '删除' : 'Delete',
+      cancelLabel: zh ? '取消' : 'Cancel',
+      danger: true,
+    })
+    if (!confirmed) return
+    setBusyTopicId(conv.id)
+    try {
+      await chatApi.deleteConversation(conv.id)
+      await reload()
+      if (currentConversationId === conv.id) {
+        await handleOpenHome()
+      }
+    } catch (err) {
+      notifyError(botErrorMessage(err))
+    } finally {
+      setBusyTopicId(null)
+    }
+  }
+
   const isHomeCurrent =
     Boolean(bot?.homeConversationId) && currentConversationId === bot?.homeConversationId
 
@@ -133,14 +225,16 @@ export function BotChatsPanel({
             </Button>
           </div>
           <div className="kv-bot-panel-card">
-            <button
-              type="button"
-              onClick={() => void handleOpenHome()}
-              className={`kv-bot-panel-row kv-bot-panel-row--interactive ${
+            <div
+              className={`kv-bot-panel-row kv-bot-panel-row--interactive gap-2 ${
                 isHomeCurrent ? 'is-selected font-medium' : ''
               }`}
             >
-              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => void handleOpenHome()}
+                className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+              >
                 {bot ? (
                   <BotAvatar avatar={bot.avatar} color={bot.color} size={24} paused={bot.paused} />
                 ) : (
@@ -156,9 +250,22 @@ export function BotChatsPanel({
                     {zh ? '主对话 · 常驻跟进入口' : 'Home Chat'}
                   </div>
                 </div>
+              </button>
+              <div className="flex shrink-0 items-center gap-1">
+                {bot && (
+                  <IconButton
+                    size="xs"
+                    variant="ghost"
+                    disabled={rotatingHome}
+                    label={zh ? '开启新主对话' : 'Start New Home Chat'}
+                    onClick={() => void handleRotateHomeChat()}
+                  >
+                    <MessageSquarePlus size={13} strokeWidth={1.8} />
+                  </IconButton>
+                )}
+                <span className="kv-bot-meta-chip shrink-0">{zh ? '主对话' : 'Home'}</span>
               </div>
-              <span className="kv-bot-meta-chip shrink-0">{zh ? '主对话' : 'Home'}</span>
-            </button>
+            </div>
           </div>
         </section>
 
@@ -230,26 +337,49 @@ export function BotChatsPanel({
             <div className="kv-bot-panel-card kv-bot-panel-divide">
               {topicChats.map((conv) => {
                 const selected = currentConversationId === conv.id
+                const isBusy = busyTopicId === conv.id
                 const title =
                   displayConversationTitle(conv.title, conv.preview) || (zh ? '新对话' : 'New chat')
                 return (
-                  <button
+                  <div
                     key={conv.id}
-                    type="button"
-                    onClick={() => onOpenConversation?.(conv.id)}
-                    className={`kv-bot-panel-row kv-bot-panel-row--interactive ${
+                    className={`kv-bot-panel-row kv-bot-panel-row--interactive group/topic gap-1.5 ${
                       selected ? 'is-selected font-medium' : ''
                     }`}
                   >
-                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => onOpenConversation?.(conv.id)}
+                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                    >
                       <MessageSquare
                         size={13.5}
                         strokeWidth={1.75}
                         className="shrink-0 text-[var(--text-muted)]"
                       />
                       <span className="min-w-0 flex-1 truncate text-[12.5px] text-[var(--text)]">{title}</span>
+                    </button>
+                    <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity duration-[var(--kv-dur-fast)] ease-kv-out focus-within:opacity-100 group-hover/topic:opacity-100">
+                      <IconButton
+                        size="xs"
+                        variant="ghost"
+                        disabled={isBusy}
+                        label={zh ? '归档子话题' : 'Archive Topic'}
+                        onClick={() => void handleArchiveTopic(conv)}
+                      >
+                        <Archive size={12} strokeWidth={1.75} />
+                      </IconButton>
+                      <IconButton
+                        size="xs"
+                        variant="ghost"
+                        disabled={isBusy}
+                        label={zh ? '删除子话题' : 'Delete Topic'}
+                        onClick={() => void handleDeleteTopic(conv)}
+                      >
+                        <Trash2 size={12} strokeWidth={1.75} />
+                      </IconButton>
                     </div>
-                  </button>
+                  </div>
                 )
               })}
             </div>

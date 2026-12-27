@@ -1,5 +1,6 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { selectEnvironmentView } from '../../api/environmentView'
 import { api } from '../../api/tauri'
 import * as appNoticeStore from '../../components/appNoticeStore'
 import type { BotSummary, BotUsageReport, VaultSecretMeta } from '../../api/botContracts'
@@ -7,7 +8,7 @@ import { BotPagesPanel } from './BotPagesPanel'
 import { BotSettingsPanel } from './BotSettingsPanel'
 import { BotUsageSection } from './BotUsageSection'
 import { BotVaultSection } from './BotVaultSection'
-import { setBotsSnapshotLocal } from './botsStore'
+import { getBotsSnapshotSync, markBotActivitySeen, refreshBotsSnapshot, setBotsSnapshotLocal } from './botsStore'
 
 vi.mock('../knowledge/knowledgeBase', () => ({
   kbListLibraries: vi.fn(async () => []),
@@ -53,6 +54,7 @@ vi.mock('../../api/tauri', () => ({
     botsDeletePage: vi.fn(async () => {}),
     releaseHtmlPreview: vi.fn(async () => {}),
     openLocalFile: vi.fn(async () => {}),
+    botsMarkItemsSeen: vi.fn(async () => {}),
     onBotsChanged: vi.fn(async () => () => {}),
   },
 }))
@@ -299,6 +301,10 @@ describe('Bot Upgrades UI', () => {
     )
   })
 
+  afterEach(() => {
+    selectEnvironmentView('', true)
+  })
+
   it('surfaces initial botsVaultList() errors via notifyError instead of showing No local secrets', async () => {
     const notifySpy = vi.spyOn(appNoticeStore, 'notifyError')
     vi.mocked(api.botsVaultList).mockRejectedValueOnce(new Error('vault file unreadable'))
@@ -309,5 +315,151 @@ describe('Bot Upgrades UI', () => {
     expect(screen.getByText(/读取凭据列表失败/)).toBeVisible()
     expect(screen.queryByText(/暂无本地凭据/)).toBeNull()
     notifySpy.mockRestore()
+  })
+
+  it('exposes tidyUp.lastError and hides Vault on remote desktop hosts to avoid 403', async () => {
+    const botWithError = makeBot({
+      tidyUp: {
+        enabled: true,
+        every: 'night',
+        consecutiveFailures: 2,
+        lastError: 'provider timeout during nightly tidy-up',
+      },
+    })
+    setBotsSnapshotLocal({ bots: [botWithError] })
+    vi.mocked(api.botsGetSnapshot).mockResolvedValue({ bots: [botWithError] })
+
+    selectEnvironmentView('remote-host-1', false)
+    setBotsSnapshotLocal({ bots: [botWithError] })
+
+    render(<BotSettingsPanel botId="bot_alpha" active lang="zh" />)
+
+    expect(await screen.findByText(/provider timeout during nightly tidy-up/)).toBeVisible()
+    expect(screen.getByText(/连续失败 2 次/)).toBeVisible()
+    expect(screen.queryByText('本地安全凭据箱')).toBeNull()
+    expect(api.botsVaultList).not.toHaveBeenCalled()
+  })
+
+  it('disables Vault editing and explains external CLI boundary when Bot uses external runtime', async () => {
+    const externalBot = makeBot({
+      runtime: {
+        followDefault: false,
+        agentRuntime: { kind: 'external', externalAgentId: 'claude' },
+      },
+    })
+    setBotsSnapshotLocal({ bots: [externalBot] })
+    vi.mocked(api.botsGetSnapshot).mockResolvedValue({ bots: [externalBot] })
+    vi.mocked(api.botsVaultList).mockResolvedValue([
+      {
+        id: 'sec_1',
+        name: 'GITHUB_TOKEN',
+        description: 'CI token',
+        maskedPreview: '••••abcd',
+        allowedBotIds: ['bot_alpha'],
+        createdAt: 1700000000,
+        updatedAt: 1700000000,
+      },
+    ])
+
+    render(<BotSettingsPanel botId="bot_alpha" active lang="zh" />)
+
+    expect(await screen.findByText(/外部 CLI 进程不会注入/)).toBeVisible()
+    expect(screen.getByRole('button', { name: '添加凭据' })).toBeDisabled()
+    expect(await screen.findByRole('switch', { name: '授权凭据 GITHUB_TOKEN 给当前 Bot' })).toBeDisabled()
+  })
+
+  it('does not render or invoke local browser open on remote desktop sessions in BotPagesPanel', async () => {
+    selectEnvironmentView('remote-host-1', false)
+    vi.mocked(api.botsListPages).mockResolvedValue([
+      {
+        id: 'pg_1',
+        botId: 'bot_alpha',
+        slug: 'daily-brief',
+        title: '每日概览',
+        height: 480,
+        revision: 1,
+        updatedAt: Math.floor(Date.now() / 1000) - 10,
+      },
+    ])
+    vi.mocked(api.botsOpenPagePreview).mockResolvedValue({
+      id: 'prev_remote',
+      url: 'http://127.0.0.1:43210/preview/prev_remote',
+      slug: 'daily-brief',
+      title: '每日概览',
+      height: 480,
+      revision: 1,
+      updatedAt: Math.floor(Date.now() / 1000) - 10,
+    })
+
+    render(<BotPagesPanel botId="bot_alpha" active lang="zh" />)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('html-frame')).toHaveAttribute(
+        'data-src',
+        'http://127.0.0.1:43210/preview/prev_remote',
+      )
+    })
+    expect(screen.queryByRole('button', { name: '在浏览器打开' })).toBeNull()
+    expect(api.botsOpenPageInBrowser).not.toHaveBeenCalled()
+  })
+
+  it('chains dirty follow-up fetch before resolving refreshBotsSnapshot when markBotActivitySeen bumps epoch', async () => {
+    const initialBot = makeBot({ unseenItemActivity: true, itemsSeenEventId: 1, itemsLastEventId: 2 })
+    const staleServerBot = makeBot({ unseenItemActivity: true, itemsSeenEventId: 1, itemsLastEventId: 2, needsYouCount: 3 })
+    const freshServerBot = makeBot({ unseenItemActivity: false, itemsSeenEventId: 2, itemsLastEventId: 2, needsYouCount: 3 })
+    const createdGroup = {
+      id: 'grp_new',
+      name: '新群聊',
+      revision: 1,
+      sidebarOrder: 0,
+      replyMode: { kind: 'mentions' as const },
+      members: [],
+      threads: [],
+      createdAt: 1700000001,
+      updatedAt: 1700000001,
+    }
+    setBotsSnapshotLocal({ bots: [initialBot], groupRooms: [] })
+
+    let resolveFirst!: (snap: { bots: BotSummary[]; groupRooms: [] }) => void
+    const firstFetch = new Promise<{ bots: BotSummary[]; groupRooms: [] }>((resolve) => {
+      resolveFirst = resolve
+    })
+    let resolveSecond!: (snap: { bots: BotSummary[]; groupRooms: [typeof createdGroup] }) => void
+    const secondFetch = new Promise<{ bots: BotSummary[]; groupRooms: [typeof createdGroup] }>((resolve) => {
+      resolveSecond = resolve
+    })
+    vi.mocked(api.botsGetSnapshot)
+      .mockReset()
+      .mockImplementationOnce(() => firstFetch)
+      .mockImplementationOnce(() => secondFetch)
+
+    const refreshPromise = refreshBotsSnapshot()
+    let settled = false
+    void refreshPromise.then(() => { settled = true })
+
+    // Optimistic local mark bumps snapshotEpoch while firstFetch is in flight.
+    markBotActivitySeen('bot_alpha', 2)
+    expect(getBotsSnapshotSync().bots[0].unseenItemActivity).toBe(false)
+
+    await act(async () => {
+      resolveFirst({ bots: [staleServerBot], groupRooms: [] })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // Must NOT resolve with stale snapshot before the chained follow-up fetch finishes.
+    expect(settled).toBe(false)
+    expect(api.botsGetSnapshot).toHaveBeenCalledTimes(2)
+
+    let resolvedSnapshot!: Awaited<ReturnType<typeof refreshBotsSnapshot>>
+    await act(async () => {
+      resolveSecond({ bots: [freshServerBot], groupRooms: [createdGroup] })
+      resolvedSnapshot = await refreshPromise
+    })
+
+    expect(settled).toBe(true)
+    expect(resolvedSnapshot.bots[0].needsYouCount).toBe(3)
+    expect(resolvedSnapshot.bots[0].unseenItemActivity).toBe(false)
+    expect(resolvedSnapshot.groupRooms?.map((g) => g.id)).toEqual(['grp_new'])
   })
 })

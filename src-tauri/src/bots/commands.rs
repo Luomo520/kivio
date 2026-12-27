@@ -13,7 +13,7 @@ use super::types::{
 };
 use super::{
     create_bot_and_home_chat, create_bot_topic_conversation, delete_bot_and_cleanup, emit_changed,
-    ensure_home_conversation, service, update_bot_and_sync,
+    ensure_home_conversation, rotate_home_conversation, service, update_bot_and_sync,
 };
 
 #[cfg_attr(feature = "desktop", tauri::command)]
@@ -331,6 +331,17 @@ pub async fn bots_open_home_chat(
     bot_id: String,
 ) -> Result<serde_json::Value, String> {
     let conversation = ensure_home_conversation(&app, &bot_id).await?;
+    Ok(serde_json::json!({
+        "conversation": conversation,
+    }))
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bots_new_home_chat(
+    app: AppHandle,
+    bot_id: String,
+) -> Result<serde_json::Value, String> {
+    let conversation = rotate_home_conversation(&app, &bot_id).await?;
     Ok(serde_json::json!({
         "conversation": conversation,
     }))

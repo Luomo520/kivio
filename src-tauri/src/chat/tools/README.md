@@ -32,8 +32,8 @@
 
 `NativeToolEntry` 同时持有两项可见性元数据，均为唯一来源：
 
-- `read_only_actions`：`automation`、`schedule` 这类合并工具按 `action` 区分只读与写入。规划、Chat 与只读子代理保留这类工具，但执行时拒绝写入 action；审批同样按 action 判断。合并工具不并行。
-- `load_mode`：常驻工具进入模型工具列表；按需工具在本轮全部过滤完成后从列表移出（`chat/tool_on_demand.rs`），模型通过 `read tool://`、`read tool://<name>` 和 `write tool://<name>` 发现与执行，直接按名调用仍可执行。`write tool://X` 在 `ApplicationToolExecutor::resolve_tool_call` 中先解析成 X，之后的记录、审批、校验、Hook 与超时都按 X 处理。本轮没有 `read`/`write` 时按需工具保持列出。设置 `chatTools.toolsOnDemand` 关闭后恢复全量列表。决策见 [ADR-0008](../../../../docs/adr/0008-low-frequency-tools-load-on-demand.md)。
+- `read_only_actions`：`automation`、`schedule` 这类合并工具按 `action` 区分只读与写入。规划、Chat 与只读子代理保留这类工具并自动裁剪写入专用巨型参数属性，执行时拒绝写入 action；审批同样按 action 判断。合并工具不并行。
+- `load_mode`：常驻工具进入模型工具列表；按需工具（及超阈值未 `@mention` 的外部 MCP 工具）在本轮全部过滤完成后从列表移出（`chat/tool_on_demand.rs`），在全部模式（含无 `write` 的 `Plan` 与 `Chat`）下自动挂载 `tool_search` 与 `tool_call` 检索和执行，并继续兼容 `read tool://`、`write tool://<name>` 与直接按名调用。`tool_call` 与 `write tool://X` 均在 `ApplicationToolExecutor::resolve_tool_call` 中先解析成目标工具 X，之后的记录、审批、MCP 授权、校验、Hook 与超时都按 X 处理。设置 `chatTools.toolsOnDemand` 关闭后恢复全量列表。决策见 [ADR-0008](../../../../docs/adr/0008-low-frequency-tools-load-on-demand.md)。
 
 旧工具名（如 `automation_list`、`read_file`）经 `mcp/types.rs` 的 `LEGACY_TOOL_ALIASES` 路由到现名，合并工具同时补上对应 `action`。各模式实际下发的工具与估算成本由 `chat/commands/tool_baseline_tests.rs` 锁定。
 

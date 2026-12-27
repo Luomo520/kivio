@@ -296,11 +296,11 @@ pub(crate) mod routing {
 }
 
 pub mod items {
-    use super::store::{now_secs, BotStore};
+    use super::store::BotStore;
     use super::types::{BotItem, BotItemLinkKind};
     use crate::host::{AppHandle, Manager};
     use rusqlite::params;
-    use serde_json::{json, Value};
+    use serde_json::Value;
     use std::sync::OnceLock;
 
     pub use kivio_work::bots::items::*;
@@ -461,6 +461,7 @@ pub mod items {
 
     /// Called by `scheduled_tasks` when a scheduled task run finishes or reaches terminal status.
     /// Transitions any `waiting` item linked to `task.id` back to `working` and records `wait_ended`.
+    /// Wakes on both success and failure/interruption so waiting items never stall permanently.
     pub fn on_schedule_settled(
         app: &AppHandle,
         task: &crate::scheduled_tasks::types::ScheduledTask,
@@ -474,82 +475,121 @@ pub mod items {
         };
         let is_completed_once = task.status == crate::scheduled_tasks::types::TaskStatus::Completed;
         let run_succeeded = run.status == crate::scheduled_tasks::types::RunStatus::Succeeded;
-        if !run_succeeded && !is_completed_once {
+        let run_failed = matches!(
+            run.status,
+            crate::scheduled_tasks::types::RunStatus::Failed
+                | crate::scheduled_tasks::types::RunStatus::Interrupted
+        );
+        if !run_succeeded && !run_failed && !is_completed_once {
             return;
         }
 
-        let now = now_secs();
-        let summary = if run.precheck_result.is_some() && run_succeeded {
-            format!("关联定时任务「{}」前置预检已通过并触发。", task.name)
+        let err_detail = run
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("（{}）", truncate_str(s, 240)))
+            .unwrap_or_default();
+        let (run_status_str, summary) = if run.status
+            == crate::scheduled_tasks::types::RunStatus::Failed
+        {
+            (
+                "failed",
+                format!(
+                    "关联定时任务「{}」执行失败{}，请排查错误并决定下一步处理。",
+                    task.name, err_detail
+                ),
+            )
+        } else if run.status == crate::scheduled_tasks::types::RunStatus::Interrupted {
+            (
+                "interrupted",
+                format!(
+                    "关联定时任务「{}」执行被中断{}，请核实现状并处理异常。",
+                    task.name, err_detail
+                ),
+            )
+        } else if run.precheck_result.is_some() && run_succeeded {
+            (
+                "succeeded",
+                format!("关联定时任务「{}」前置预检已通过并触发。", task.name),
+            )
         } else if is_completed_once && !run_succeeded {
-            format!(
-            "关联定时等待「{}」已到达截止时刻（注意：这不代表外部条件已自动满足，请亲自核实现状）。",
-            task.name
-        )
+            (
+                    "completed",
+                    format!(
+                        "关联定时等待「{}」已到达截止时刻（注意：这不代表外部条件已自动满足，请亲自核实现状）。",
+                        task.name
+                    ),
+                )
         } else {
-            format!("关联定时任务「{}」已完成本次触发。", task.name)
+            (
+                "succeeded",
+                format!("关联定时任务「{}」已完成本次触发。", task.name),
+            )
         };
 
-        let mut need_drain = false;
-        let _ = bots.store.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT i.uid, i.conversation_id
-                 FROM bot_item_links l
-                 JOIN bot_items i ON i.uid = l.item_uid
-                 WHERE l.kind = 'schedule' AND l.ref = ?1 AND i.status = 'waiting'",
-                )
-                .map_err(|e| format!("query waiting items for schedule: {e}"))?;
-            let targets: Vec<(String, String)> = stmt
-                .query_map(params![task.id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(|e| format!("map waiting items: {e}"))?
-                .filter_map(Result::ok)
-                .collect();
-
-            for (uid, item_conv_id) in targets {
-                // If the scheduled task already ran in the exact same conversation, don't send a redundant second wake message;
-                // if the item lives on a different conversation (or the task expired without running a turn), mark `owed` to wake it!
-                let same_conv_already_ran =
-                    run_succeeded && run.conversation_id.as_deref() == Some(item_conv_id.as_str());
-                let mail_state = if same_conv_already_ran {
-                    "none"
-                } else {
-                    "owed"
-                };
-                if mail_state == "owed" {
-                    need_drain = true;
+        match settle_waiting_schedule_items(
+            &bots.store,
+            &task.id,
+            &task.name,
+            run_status_str,
+            run_succeeded,
+            run.conversation_id.as_deref(),
+            &summary,
+        ) {
+            Ok((settled_any, need_drain)) => {
+                if settled_any {
+                    super::emit_changed(app);
                 }
-                let ev_id = insert_item_event(
-                    conn,
-                    &uid,
-                    None,
-                    "wait_ended",
-                    &json!({ "kind": "schedule", "id": task.id, "name": task.name }),
-                    &json!({ "summary": summary }),
-                    mail_state,
-                    now,
-                )?;
-                let _ = conn.execute(
-                    "UPDATE bot_items SET
-                    status = 'working',
-                    wait_summary = NULL,
-                    version = version + 1,
-                    last_event_id = ?1,
-                    last_activity_at = ?2,
-                    updated_at = ?2
-                 WHERE uid = ?3",
-                    params![ev_id, now, uid],
-                );
+                if need_drain {
+                    let app_clone = app.clone();
+                    crate::host::async_runtime::spawn(async move {
+                        drain_owed_item_mail(&app_clone).await;
+                    });
+                }
             }
-            Ok(())
-        });
+            Err(err) => {
+                eprintln!("[bots] on_schedule_settled failed for {}: {err}", task.id);
+            }
+        }
+    }
 
-        super::emit_changed(app);
-        if need_drain {
-            let app_clone = app.clone();
-            crate::host::async_runtime::spawn(async move {
-                drain_owed_item_mail(&app_clone).await;
-            });
+    /// Called by orchestration when a delegated sub-conversation reaches a terminal state
+    /// (`completed` / `failed` / `cancelled` / `interrupted`). Transitions any linked `waiting`
+    /// item back to `working`, records `wait_ended`, and wakes the owning Bot conversation.
+    pub fn on_delegation_settled(
+        app: &AppHandle,
+        delegation_ref: &str,
+        status: &str,
+        summary: Option<&str>,
+    ) {
+        let Some(bots) = super::try_service(app) else {
+            return;
+        };
+        let mut resolved_refs = vec![delegation_ref.to_string()];
+        if let Some(queue) = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+        {
+            for candidate in queue.delegation_refs_for_task(delegation_ref) {
+                let trimmed = candidate.trim();
+                if !trimmed.is_empty() && !resolved_refs.iter().any(|r| r == trimmed) {
+                    resolved_refs.push(trimmed.to_string());
+                }
+            }
+        }
+        let refs: Vec<&str> = resolved_refs.iter().map(String::as_str).collect();
+        match settle_waiting_delegation_items_for_refs(&bots.store, &refs, status, summary) {
+            Ok(true) => {
+                super::emit_changed(app);
+                let app_clone = app.clone();
+                crate::host::async_runtime::spawn(async move {
+                    drain_owed_item_mail(&app_clone).await;
+                });
+            }
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("[bots] on_delegation_settled failed for {delegation_ref}: {err}");
+            }
         }
     }
 
@@ -640,7 +680,9 @@ pub mod tidy_up {
     use crate::host::{AppHandle, Manager};
     use crate::state::AppState;
     use serde_json::json;
+    use std::collections::HashMap;
     use std::fs;
+    use std::sync::OnceLock;
     use std::time::Duration;
 
     use super::memory::parse_memory_document;
@@ -648,6 +690,114 @@ pub mod tidy_up {
     use super::types::BotUpdateInput;
 
     pub use kivio_work::bots::tidy_up::*;
+
+    const CAS_CONFLICT_COOLDOWN_SECS: i64 = 30 * 60;
+
+    #[derive(Default)]
+    pub(super) struct AutoTidyBackoff {
+        next_allowed_at: HashMap<String, i64>,
+    }
+
+    impl AutoTidyBackoff {
+        pub(super) fn is_in_cooldown(&self, bot_id: &str, now_ts: i64) -> bool {
+            self.next_allowed_at
+                .get(bot_id)
+                .is_some_and(|&until| now_ts < until)
+        }
+
+        pub(super) fn record_success(&mut self, bot_id: &str) {
+            self.next_allowed_at.remove(bot_id);
+        }
+
+        pub(super) fn record_cas_conflict(&mut self, bot_id: &str, now_ts: i64) -> i64 {
+            let until = now_ts + CAS_CONFLICT_COOLDOWN_SECS;
+            self.next_allowed_at.insert(bot_id.to_string(), until);
+            until
+        }
+
+        /// Backoff per failure so an overnight outage cannot trigger 5 consecutive retries
+        /// inside the 03:00-08:00 (5h) window and permanently disable `tidy_up.enabled`:
+        /// 1st failure -> 6h (skips rest of tonight), 2nd -> 24h, 3rd+ -> 48h.
+        pub(super) fn record_failure(
+            &mut self,
+            bot_id: &str,
+            consecutive_failures: u32,
+            now_ts: i64,
+        ) -> i64 {
+            let cooldown_secs = match consecutive_failures {
+                0 | 1 => 6 * 3600,
+                2 => 24 * 3600,
+                _ => 48 * 3600,
+            };
+            let until = now_ts + cooldown_secs;
+            self.next_allowed_at.insert(bot_id.to_string(), until);
+            until
+        }
+
+        pub(super) fn evict(&mut self, bot_id: &str) {
+            self.next_allowed_at.remove(bot_id);
+        }
+    }
+
+    pub(super) fn auto_tidy_backoff() -> &'static parking_lot::Mutex<AutoTidyBackoff> {
+        static BACKOFF: OnceLock<parking_lot::Mutex<AutoTidyBackoff>> = OnceLock::new();
+        BACKOFF.get_or_init(|| parking_lot::Mutex::new(AutoTidyBackoff::default()))
+    }
+
+    pub(super) fn is_tidy_cas_conflict(err: &str) -> bool {
+        err.starts_with("tidy_cas_conflict:")
+    }
+
+    /// Updates `tidy_up` config and in-memory failure backoff after a Tidy-Up attempt.
+    /// Returns `false` and evicts backoff if the Bot was deleted concurrently so no stale
+    /// cooldown entry is ever written back after `delete_bot_and_cleanup`.
+    pub(super) fn record_tidy_up_outcome(
+        store: &super::store::BotStore,
+        backoff: &mut AutoTidyBackoff,
+        bot_id: &str,
+        now: i64,
+        run_res: &Result<TidyUpOutcome, String>,
+    ) -> bool {
+        let Ok(latest_bot) = store.get_bot(bot_id) else {
+            backoff.evict(bot_id);
+            return false;
+        };
+        let mut next_cfg = latest_bot.tidy_up;
+        let mut persist_cfg = true;
+        match run_res {
+            Ok(_) => {
+                next_cfg.last_run_at = Some(now);
+                next_cfg.through_at = Some(now);
+                next_cfg.consecutive_failures = 0;
+                next_cfg.last_error = None;
+                backoff.record_success(bot_id);
+            }
+            Err(err) if is_tidy_cas_conflict(err) => {
+                // CAS conflict means MEMORY.md was modified concurrently — NOT a model failure.
+                // Cool down briefly without incrementing `consecutive_failures` or disabling Tidy-Up.
+                backoff.record_cas_conflict(bot_id, now);
+                persist_cfg = false;
+            }
+            Err(err) => {
+                next_cfg.consecutive_failures = next_cfg.consecutive_failures.saturating_add(1);
+                next_cfg.last_error = Some(err.clone());
+                backoff.record_failure(bot_id, next_cfg.consecutive_failures, now);
+                if next_cfg.consecutive_failures >= 5 {
+                    next_cfg.enabled = false;
+                }
+            }
+        }
+        if persist_cfg {
+            let _ = store.update_bot(
+                bot_id,
+                BotUpdateInput {
+                    tidy_up: Some(next_cfg),
+                    ..Default::default()
+                },
+            );
+        }
+        true
+    }
 
     pub async fn run_tidy_up_now(app: &AppHandle, bot_id: &str) -> Result<TidyUpOutcome, String> {
         let bots = super::try_service(app).ok_or_else(|| "Bots 服务未初始化".to_string())?;
@@ -757,34 +907,13 @@ pub mod tidy_up {
         .await;
 
         let now = now_secs();
-        let mut next_cfg = bots
-            .store
-            .get_bot(bot_id)
-            .map(|latest| latest.tidy_up)
-            .unwrap_or_else(|_| bot.tidy_up.clone());
-        match &run_res {
-            Ok(_) => {
-                next_cfg.last_run_at = Some(now);
-                next_cfg.through_at = Some(now);
-                next_cfg.consecutive_failures = 0;
-                next_cfg.last_error = None;
-            }
-            Err(err) => {
-                next_cfg.consecutive_failures = next_cfg.consecutive_failures.saturating_add(1);
-                next_cfg.last_error = Some(err.clone());
-                if next_cfg.consecutive_failures >= 5 {
-                    next_cfg.enabled = false;
-                }
-            }
+        let still_exists = {
+            let mut backoff = auto_tidy_backoff().lock();
+            record_tidy_up_outcome(&bots.store, &mut backoff, bot_id, now, &run_res)
+        };
+        if still_exists {
+            super::emit_changed(app);
         }
-        let _ = bots.store.update_bot(
-            bot_id,
-            BotUpdateInput {
-                tidy_up: Some(next_cfg),
-                ..Default::default()
-            },
-        );
-        super::emit_changed(app);
         run_res
     }
 
@@ -803,6 +932,12 @@ pub mod tidy_up {
                 };
                 let candidates = bots_svc.store.list_bots();
                 for bot in candidates {
+                    if auto_tidy_backoff()
+                        .lock()
+                        .is_in_cooldown(&bot.id, now.timestamp())
+                    {
+                        continue;
+                    }
                     let fact_count = bots_svc
                         .store
                         .read_memory_document(&bot.id)
@@ -823,20 +958,8 @@ pub mod tidy_up {
                             continue;
                         }
                     }
-                    // Hold the Home Chat send reservation across the entire Tidy-Up run!
-                    let state = app.state::<AppState>();
-                    let _home_hold = match bot.home_conversation_id.as_deref() {
-                        Some(home_id) => {
-                            match crate::chat::commands::ChatSendReservation::try_acquire(
-                                state.inner(),
-                                home_id,
-                            ) {
-                                Some(guard) => Some(guard),
-                                None => continue,
-                            }
-                        }
-                        None => None,
-                    };
+                    // Do NOT acquire Home Chat's `ChatSendReservation`: Tidy-Up is already protected
+                    // by `memory_turns` + CAS signature verification and must not block user chats.
                     let _ = run_tidy_up_now(&app, &bot.id).await;
                 }
             }
@@ -975,9 +1098,19 @@ pub fn prepare_bot_turn_prompts(
     let mut commit = runtime::PendingContextCommit::default();
     commit.lifecycle_id = conversation.context_state.lifecycle_id;
     let [memory, roster] = runtime::bot_snapshot_blocks(&bots.store, &bot.id);
+    let projects_block = crate::chat::storage::get_projects(app)
+        .ok()
+        .map(|projects| {
+            projects
+                .into_iter()
+                .map(|p| (p.id, p.name, p.root_path.unwrap_or_default()))
+                .collect::<Vec<_>>()
+        })
+        .and_then(|list| runtime::format_registered_projects_block(&list));
     for (kind, block) in [
         (runtime::SnapshotKind::Memory, memory),
         (runtime::SnapshotKind::Roster, roster),
+        (runtime::SnapshotKind::Projects, projects_block),
     ] {
         dynamic_parts.extend(bots.context_cache.prepare_snapshot(
             &conversation.id,
@@ -1047,8 +1180,7 @@ pub fn prepare_bot_turn_prompts(
     })
 }
 
-/// Returns the compact Kivio Bots roster & `bot_send` guidance for an ordinary non-Bot conversation
-/// (`None` when 0 Bots exist).
+/// Returns the compact Kivio Bots roster & `bot_send` guidance for an ordinary non-Bot conversation.
 pub fn ordinary_chat_bots_context(
     app: &AppHandle,
     conversation: &Conversation,
@@ -1062,7 +1194,17 @@ pub fn ordinary_chat_bots_context(
         return None;
     }
     let bots = try_service(app)?;
-    runtime::build_ordinary_chat_bots_context(&bots.store, latest_user_text)
+    let can_create = !kivio_host_core::shell::is_subagent_child_conversation_id(&conversation.id)
+        && !group_mentions::is_bot_group_seat_conversation_id(&conversation.id)
+        && !crate::chat::orchestration::is_read_only(conversation)
+        && !conversation.archived
+        && !app
+            .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+            .is_some_and(|queue| queue.owner(&conversation.id).is_some())
+        && !app
+            .try_state::<crate::scheduled_tasks::ScheduledTasks>()
+            .is_some_and(|tasks| tasks.is_scheduled_conversation_busy(&conversation.id));
+    runtime::build_ordinary_chat_bots_context_for_session(&bots.store, latest_user_text, can_create)
 }
 
 /// Returns CLI daemon instructions for `Kivio-server` Bot tools (for Bot conversations, ordinary
@@ -1390,8 +1532,119 @@ pub async fn ensure_home_conversation(
     service(app)
         .store
         .set_home_conversation_id(&bot.id, &conv.id)?;
+    if let Some(previous) = previous {
+        if let Err(err) =
+            items::rebind_open_items_conversation(&service(app).store, &bot.id, previous, &conv.id)
+        {
+            eprintln!("[bots] rebind open items on home recovery failed: {err}");
+        }
+    }
     emit_changed(app);
     Ok(conv)
+}
+
+/// Rotates a Bot's Home Chat (`new-chat`): verifies no active reply, background subagent, or
+/// pending orchestration work is attached to the previous Home Chat; archives the previous Home
+/// Chat (preserving full message history); creates a fresh Home Chat inheriting the Bot's runtime
+/// and home directory; atomically rebinds scheduled tasks and open items; updates
+/// `bot.home_conversation_id`; clears stale turn context cache; and broadcasts change events.
+pub async fn rotate_home_conversation(
+    app: &AppHandle,
+    bot_id: &str,
+) -> Result<Conversation, String> {
+    let home_mutex = service(app).home_mutex(bot_id);
+    let _guard = home_mutex.lock().await;
+
+    service(app).ensure_available(bot_id)?;
+    let bot = service(app).store.get_bot(bot_id)?;
+    let previous_home_id = bot.home_conversation_id.clone();
+
+    let state = app.state::<AppState>();
+    let _prev_reservation = match previous_home_id.as_deref() {
+        Some(prev_id) => Some(
+            crate::chat::commands::ChatSendReservation::try_acquire(state.inner(), prev_id)
+                .ok_or_else(|| {
+                    "当前主对话正在回复中，请先停止或等待本轮回复完成后再开启新主对话".to_string()
+                })?,
+        ),
+        None => None,
+    };
+
+    if let Some(prev_id) = previous_home_id.as_deref() {
+        if state.sub_agents.jobs.has_running_in_root(prev_id) {
+            return Err(
+                "当前主对话仍有运行中的后台子代理任务，请等待其完成或取消后再开启新主对话"
+                    .to_string(),
+            );
+        }
+        if app
+            .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+            .is_some_and(|queue| queue.has_active_work_for_owner(prev_id))
+        {
+            return Err(
+                "当前主对话仍有未完成的委派子任务或待投递队列消息，请等待其结算后再开启新主对话"
+                    .to_string(),
+            );
+        }
+    }
+
+    let conv_id = format!("conv_{}", Uuid::new_v4());
+    let (provider_id, model, launch) =
+        effective_conversation_launch_for_bot(app, &bot, conv_id, bot.name.clone())?;
+    let new_conv = create_chat_conversation_configured(
+        app,
+        state.inner(),
+        provider_id,
+        model,
+        None,
+        None,
+        None,
+        None,
+        false,
+        Some(launch),
+    )
+    .await?;
+
+    if let Some(prev_id) = previous_home_id.as_deref() {
+        if app
+            .try_state::<crate::scheduled_tasks::ScheduledTasks>()
+            .is_some()
+        {
+            crate::scheduled_tasks::rebind_conversation_targets(app, prev_id, &new_conv.id)?;
+        }
+    }
+
+    service(app)
+        .store
+        .set_home_conversation_id(&bot.id, &new_conv.id)?;
+
+    if let Some(prev_id) = previous_home_id.as_deref() {
+        items::rebind_open_items_conversation(&service(app).store, &bot.id, prev_id, &new_conv.id)?;
+        if let Err(err) = crate::chat::repository::repository(app)
+            .mutate_if(app, prev_id, None, |conv| {
+                if conv.archived {
+                    return Ok(false);
+                }
+                conv.archived = true;
+                Ok(true)
+            })
+            .await
+        {
+            eprintln!("[bots] archive previous home conversation {prev_id} failed: {err}");
+        }
+        let _ = state
+            .external_live_sessions()
+            .retire_conversation(prev_id)
+            .await;
+        crate::external_agents::session::clear_live_handle(app, prev_id);
+        let mut evicted = HashSet::new();
+        evicted.insert(prev_id.to_string());
+        service(app).context_cache.evict_conversations(&evicted);
+    }
+
+    emit_changed(app);
+    let _ = app.emit("chat-conversations-changed", ());
+    Ok(new_conv)
 }
 
 pub async fn create_bot_topic_conversation(
@@ -1779,6 +2032,7 @@ pub async fn delete_bot_and_cleanup(app: &AppHandle, bot_id: &str) -> Result<(),
         }
         conv.bot_id = None;
         conv.archived = true;
+        conv.external_cwd = None;
         Ok(true)
     })
     .await
@@ -1790,6 +2044,7 @@ pub async fn delete_bot_and_cleanup(app: &AppHandle, bot_id: &str) -> Result<(),
     crate::im::on_bot_deleted(app, bot_id);
     bots.memory_turns.evict_bot(bot_id);
     bots.context_cache.evict_conversations(&roots);
+    tidy_up::auto_tidy_backoff().lock().evict(bot_id);
     bots.evict_home_lock(bot_id);
     crate::remote_web::record_shell_bot_deleted(app, bot_id);
     emit_changed(app);
@@ -1983,4 +2238,359 @@ fn bot_activity_guard_publishes_running_then_idle_without_stale_running_count() 
     }
     assert_eq!(emitted.lock().as_slice(), &[1, 0]);
     app.unlisten(listener_id);
+}
+
+#[cfg(test)]
+#[test]
+fn rotate_home_conversation_archives_old_rebinds_schedules_and_clears_cache() {
+    use crate::chat::commands::ChatSendReservation;
+    use crate::chat::repository::{repository, ConversationRepository};
+    use crate::scheduled_tasks::{
+        types::{ScheduleRule, ScheduledTaskInput, TaskSource, TaskTarget},
+        ScheduledTasks,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = &crate::host::AppHandle::new(dir.path().join("app"));
+    app.manage(crate::state::test_app_state());
+    app.manage(ConversationRepository::default());
+    app.manage(Bots::load(dir.path().join("bots")).unwrap());
+    app.manage(ScheduledTasks::load(dir.path().join("schedules")).unwrap());
+
+    let bots = service(app);
+    let (bot, _) = bots
+        .store
+        .create_bot(BotCreateInput {
+            name: "翻篇专员".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    crate::host::async_runtime::block_on(async {
+        let old_home = ensure_home_conversation(app, &bot.id).await.unwrap();
+        let state = app.state::<AppState>();
+
+        // Seed turn context cache for the old home conversation
+        let mut commit = runtime::PendingContextCommit::default();
+        assert!(bots
+            .context_cache
+            .prepare_snapshot(
+                &old_home.id,
+                runtime::SnapshotKind::LiveWork,
+                Some("- #1 [working] 演示事项"),
+                &mut commit,
+            )
+            .is_some());
+        bots.context_cache.stage_turn_commit(&old_home.id, commit);
+        bots.context_cache.finalize_turn_commit(&old_home.id, true);
+
+        // Bind a scheduled task to the old home conversation
+        let task = crate::scheduled_tasks::save_task(
+            app,
+            ScheduledTaskInput {
+                id: None,
+                name: "每日巡检".into(),
+                prompt: "汇报状态".into(),
+                schedule: ScheduleRule::Daily { hour: 9, minute: 0 },
+                target: TaskTarget::Conversation {
+                    conversation_id: old_home.id.clone(),
+                },
+                enabled: Some(true),
+                missed_run_grace_minutes: None,
+                precheck: None,
+                provider_id_override: None,
+                model_override: None,
+                connection_id_override: None,
+                thinking_level_override: None,
+                silent_on_no_change: None,
+            },
+            TaskSource::User,
+        )
+        .await
+        .unwrap();
+
+        // Create open items + a closed item on the old home chat
+        let waiting_item = items::save_item(
+            &bots.store,
+            &bot.id,
+            &old_home.id,
+            items::SaveBotItemArgs {
+                title: Some("等待定时巡检".into()),
+                status: Some(types::BotItemStatus::Waiting),
+                wait_summary: Some("等待每日巡检".into()),
+                actor: serde_json::json!({ "kind": "bot", "id": bot.id }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        items::set_link(
+            &bots.store,
+            &bot.id,
+            waiting_item.number,
+            types::BotItemLinkKind::Schedule,
+            &task.id,
+            Some("每日巡检"),
+            false,
+            &serde_json::json!({ "kind": "bot", "id": bot.id }),
+        )
+        .unwrap();
+        let working_item = items::save_item(
+            &bots.store,
+            &bot.id,
+            &old_home.id,
+            items::SaveBotItemArgs {
+                title: Some("推进方案整理".into()),
+                status: Some(types::BotItemStatus::Working),
+                actor: serde_json::json!({ "kind": "bot", "id": bot.id }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let closed_item = items::save_item(
+            &bots.store,
+            &bot.id,
+            &old_home.id,
+            items::SaveBotItemArgs {
+                title: Some("已完成历史事项".into()),
+                status: Some(types::BotItemStatus::Done),
+                close_note: Some("归档留痕".into()),
+                actor: serde_json::json!({ "kind": "bot", "id": bot.id }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // While old home conversation has an active send reservation, rotation must reject cleanly
+        let active_hold = ChatSendReservation::try_acquire(&state, &old_home.id).unwrap();
+        assert!(rotate_home_conversation(app, &bot.id).await.is_err());
+        drop(active_hold);
+
+        // While old home conversation has a running background subagent, rotation must reject cleanly (R3)
+        let (bg_job_id, _cancel_rx) = state.sub_agents.jobs.register(
+            &old_home.id,
+            None,
+            "conv_sub_bg_1",
+            "general",
+            "后台代码分析",
+        );
+        let bg_err = rotate_home_conversation(app, &bot.id).await.unwrap_err();
+        assert!(
+            bg_err.contains("后台子代理"),
+            "unexpected active subagent rejection: {bg_err}"
+        );
+        assert!(
+            !repository(app)
+                .get(app, &old_home.id)
+                .await
+                .unwrap()
+                .archived
+        );
+        state
+            .sub_agents
+            .jobs
+            .settle(&bg_job_id, Ok("分析完成".into()));
+
+        let new_home = rotate_home_conversation(app, &bot.id).await.unwrap();
+        assert_ne!(new_home.id, old_home.id);
+        assert_eq!(new_home.bot_id.as_deref(), Some(bot.id.as_str()));
+        assert!(!new_home.archived);
+
+        // Bot record points to the new home conversation
+        let updated_bot = bots.store.get_bot(&bot.id).unwrap();
+        assert_eq!(
+            updated_bot.home_conversation_id.as_deref(),
+            Some(new_home.id.as_str())
+        );
+
+        // Previous home conversation is archived (NOT deleted)
+        let archived_old = repository(app).get(app, &old_home.id).await.unwrap();
+        assert!(archived_old.archived);
+        assert_eq!(archived_old.bot_id.as_deref(), Some(bot.id.as_str()));
+
+        // Scheduled task is atomically rebound to the new home conversation
+        let rebound_task = crate::scheduled_tasks::service(app)
+            .list()
+            .into_iter()
+            .find(|t| t.id == task.id)
+            .expect("scheduled task must survive home rotation");
+        assert_eq!(rebound_task.conversation_id, new_home.id);
+        assert!(rebound_task.enabled);
+
+        // Open items migrated to new_home while closed item preserved old_home provenance (R9)
+        assert_eq!(
+            items::get_item_detail(&bots.store, &bot.id, waiting_item.number)
+                .unwrap()
+                .item
+                .conversation_id,
+            new_home.id
+        );
+        assert_eq!(
+            items::get_item_detail(&bots.store, &bot.id, working_item.number)
+                .unwrap()
+                .item
+                .conversation_id,
+            new_home.id
+        );
+        assert_eq!(
+            items::get_item_detail(&bots.store, &bot.id, closed_item.number)
+                .unwrap()
+                .item
+                .conversation_id,
+            old_home.id
+        );
+
+        // Rebound schedule succeeding on new_home does NOT trigger duplicate owed mail
+        let (settled, need_drain) = items::settle_waiting_schedule_items(
+            &bots.store,
+            &task.id,
+            &task.name,
+            "succeeded",
+            true,
+            Some(&new_home.id),
+            "关联定时任务「每日巡检」已完成本次触发。",
+        )
+        .unwrap();
+        assert!(settled);
+        assert!(!need_drain);
+
+        // Idle working detection remains active on new_home
+        let (_, idle_working) =
+            items::build_live_work_digest(app, &bots.store, &bot.id, &new_home.id);
+        assert!(idle_working.iter().any(|(n, _)| *n == working_item.number));
+
+        // Old home conversation context cache was evicted
+        let mut commit_after = runtime::PendingContextCommit::default();
+        assert!(bots
+            .context_cache
+            .prepare_snapshot(
+                &old_home.id,
+                runtime::SnapshotKind::LiveWork,
+                Some("- #1 [working] 演示事项"),
+                &mut commit_after,
+            )
+            .is_some());
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn tidy_up_backoff_prevents_rapid_disable_and_treats_cas_conflict_as_non_failure() {
+    let mut backoff = tidy_up::AutoTidyBackoff::default();
+    let t0 = 1_700_000_000i64;
+    assert!(!backoff.is_in_cooldown("bot_1", t0));
+
+    // 1st failure -> 6h cooldown (exceeds the 5h 03:00-08:00 nightly window)
+    let until_1 = backoff.record_failure("bot_1", 1, t0);
+    assert_eq!(until_1, t0 + 6 * 3600);
+    assert!(backoff.is_in_cooldown("bot_1", t0 + 5 * 3600));
+    assert!(!backoff.is_in_cooldown("bot_1", t0 + 6 * 3600));
+
+    // 2nd failure -> 24h cooldown; 3rd+ -> 48h cooldown
+    assert_eq!(backoff.record_failure("bot_1", 2, t0), t0 + 24 * 3600);
+    assert_eq!(backoff.record_failure("bot_1", 3, t0), t0 + 48 * 3600);
+
+    // Success clears cooldown completely
+    backoff.record_success("bot_1");
+    assert!(!backoff.is_in_cooldown("bot_1", t0));
+
+    // CAS conflict only cools down briefly (30m) and is recognized as non-failure
+    assert!(tidy_up::is_tidy_cas_conflict(
+        "tidy_cas_conflict: MEMORY.md 在整理期间已发生变化"
+    ));
+    assert!(!tidy_up::is_tidy_cas_conflict("network timeout"));
+    let until_cas = backoff.record_cas_conflict("bot_1", t0);
+    assert_eq!(until_cas, t0 + 30 * 60);
+    assert!(backoff.is_in_cooldown("bot_1", t0 + 15 * 60));
+    assert!(!backoff.is_in_cooldown("bot_1", t0 + 30 * 60));
+
+    // Concurrently deleted Bot must NOT re-populate backoff after evict (R13)
+    let dir = tempfile::tempdir().unwrap();
+    let store = store::BotStore::open(dir.path().to_path_buf()).unwrap();
+    let (bot, _) = store
+        .create_bot(BotCreateInput {
+            name: "已删除员工".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store.delete_bot(&bot.id).unwrap();
+    let persisted = tidy_up::record_tidy_up_outcome(
+        &store,
+        &mut backoff,
+        &bot.id,
+        t0,
+        &Err("network timeout".into()),
+    );
+    assert!(!persisted);
+    assert!(!backoff.is_in_cooldown(&bot.id, t0));
+}
+
+#[cfg(test)]
+#[test]
+fn on_delegation_settled_and_delete_bot_clears_external_cwd() {
+    use crate::chat::repository::{repository, ConversationRepository};
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = &crate::host::AppHandle::new(dir.path().join("app"));
+    app.manage(crate::state::test_app_state());
+    app.manage(ConversationRepository::default());
+    app.manage(Bots::load(dir.path().join("bots")).unwrap());
+
+    let bots = service(app);
+    let (bot, _) = bots
+        .store
+        .create_bot(BotCreateInput {
+            name: "清理员".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Verify on_delegation_settled transitions waiting item to working on failure
+    let waiting = items::save_item(
+        &bots.store,
+        &bot.id,
+        "conv_home",
+        items::SaveBotItemArgs {
+            title: Some("外部仓库修复".into()),
+            status: Some(types::BotItemStatus::Waiting),
+            wait_summary: Some("等待委派任务完成".into()),
+            actor: serde_json::json!({ "kind": "bot", "id": bot.id }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    items::set_link(
+        &bots.store,
+        &bot.id,
+        waiting.number,
+        types::BotItemLinkKind::Delegation,
+        "task_del_42",
+        Some("外部仓库子任务"),
+        false,
+        &serde_json::json!({ "kind": "bot", "id": bot.id }),
+    )
+    .unwrap();
+
+    items::on_delegation_settled(app, "task_del_42", "failed", Some("编译失败"));
+    let settled = items::get_item_detail(&bots.store, &bot.id, waiting.number).unwrap();
+    assert_eq!(settled.item.status, types::BotItemStatus::Working);
+    assert!(settled.item.wait_summary.is_none());
+    assert_eq!(settled.events[0].kind, "wait_ended");
+    assert!(settled.events[0].data["summary"]
+        .as_str()
+        .unwrap()
+        .contains("编译失败"));
+
+    // Verify delete_bot_and_cleanup clears external_cwd on archived conversations
+    crate::host::async_runtime::block_on(async {
+        let home = ensure_home_conversation(app, &bot.id).await.unwrap();
+        assert!(home.external_cwd.is_some());
+        delete_bot_and_cleanup(app, &bot.id).await.unwrap();
+        let archived = repository(app).get(app, &home.id).await.unwrap();
+        assert!(archived.archived);
+        assert!(archived.bot_id.is_none());
+        assert!(
+            archived.external_cwd.is_none(),
+            "archived conversation must not retain deleted Bot home external_cwd"
+        );
+    });
 }

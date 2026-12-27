@@ -39,21 +39,33 @@ function asStringArray(value: unknown): string[] {
     .map((item) => item.trim())
 }
 
-/** 解析 web_search 记录的卡片视图；非 web_search 记录或解析不到任何引用时返回 null。
+/** 解析 web_search 或 code_exec 上提引文的卡片视图；无有效来源时返回 null。
  *  名字走 `canonicalToolName` 折叠，外部 CLI 的 `WebSearch`/`websearch` 也能对上。 */
 export function webSearchCardView(toolCall: ToolCallRecord): WebSearchCardView | null {
   const name = canonicalToolName(toolCall)
-  if (name !== 'web_search' && name !== 'search_web' && name !== 'google_web_search') return null
+  const isCodeExec = name === 'code_exec'
+  if (!isCodeExec && name !== 'web_search' && name !== 'search_web' && name !== 'google_web_search') return null
   const structured = kivioMcpInvocation(toolCall)?.name === 'kivio_web_search'
     ? kivioMcpResult(toolCall)
     : asObject(toolCall.structured_content ?? toolCall.structuredContent)
   if (!structured) return null
-  const rawCitations = Array.isArray(structured.citations) ? structured.citations : []
+  const rawCitations = isCodeExec
+    ? (Array.isArray(structured.webCitations)
+        ? structured.webCitations
+        : Array.isArray(structured.web_citations)
+          ? structured.web_citations
+          : [])
+    : (Array.isArray(structured.citations) ? structured.citations : [])
+  const seenUrls = isCodeExec ? new Set<string>() : null
   const citations = rawCitations
     .map((raw): Omit<WebCitationView, 'n'> | null => {
       const o = asObject(raw)
-      const url = asString(o?.url)
+      const url = asString(o?.url).trim()
       if (!url) return null
+      if (seenUrls) {
+        if (seenUrls.has(url)) return null
+        seenUrls.add(url)
+      }
       return {
         title: asString(o?.title) || hostOf(url),
         url,
@@ -64,8 +76,12 @@ export function webSearchCardView(toolCall: ToolCallRecord): WebSearchCardView |
     })
     .filter((view): view is Omit<WebCitationView, 'n'> => Boolean(view))
     // n 按「过滤后」的下标 +1 赋——后端 citations 数组顺序即来源目录顺序，
-    // 缺 url 的脏条目直接剔除，不占编号位。
+    // 缺 url 的脏条目（以及 code_exec 重复 URL）直接剔除，不占编号位。
     .map((view, index) => ({ ...view, n: index + 1 }))
+  if (isCodeExec) {
+    if (citations.length === 0) return null
+    return { queries: [], citations }
+  }
   return {
     provider: asString(structured.provider) || undefined,
     queries: asStringArray(structured.queries),

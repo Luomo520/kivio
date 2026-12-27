@@ -87,7 +87,10 @@ pub fn check_references(value: &Value, prev: &NodeOutput) -> Result<(), String> 
         }
         Value::Object(fields) => {
             for (key, value) in fields {
-                if key != "label" {
+                if !matches!(
+                    key.as_str(),
+                    "label" | "outputSchema" | "botAvatar" | "botId" | "environmentId"
+                ) {
                     check_references(value, prev)?;
                 }
             }

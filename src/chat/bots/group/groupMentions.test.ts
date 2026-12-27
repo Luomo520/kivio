@@ -47,12 +47,18 @@ describe('groupMentions', () => {
     })
   })
 
-  it('recognizes @everyone and Chinese @全体成员 / @所有人 aliases', () => {
+  it('recognizes @everyone, @all, and Chinese @全体 / @全体成员 / @所有人 aliases with fullwidth ＠ and @slug', () => {
     expect(parseGroupMentions('大家看下 @全体成员', MEMBERS).everyone).toBe(true)
+    expect(parseGroupMentions('＠全体 同步进度', MEMBERS).everyone).toBe(true)
+    expect(parseGroupMentions('@all 同步进度', MEMBERS).everyone).toBe(true)
     expect(parseGroupMentions('Hey @everyone!', MEMBERS).everyone).toBe(true)
+    expect(parseGroupMentions('＠momo-pro 请配合 @reviewer 看下', MEMBERS)).toEqual({
+      everyone: false,
+      botIds: ['bot_2', 'bot_3'],
+    })
   })
 
-  it('resolves draft audience across reply modes and /compact', () => {
+  it('resolves draft audience across reply modes, @member /compact, and bare /compact', () => {
     const mentionsOnly = computeGroupDraftAudience('普通发言不点名', MEMBERS, { kind: 'mentions' })
     expect(mentionsOnly.botIds).toEqual([])
     expect(formatGroupAudienceLabel(mentionsOnly, MEMBERS, true)).toContain('仅记录发言')
@@ -69,6 +75,26 @@ describe('groupMentions', () => {
     expect(compactAll.isCompact).toBe(true)
     expect(compactAll.compactInstructions).toBe('保留架构决策')
     expect(compactAll.botIds).toEqual(['bot_1', 'bot_2', 'bot_3'])
+
+    // Targeted `@member /compact <instructions>` matches Rust `resolve_owner_post_reach`
+    // and keeps `@Reviewer` inside `<instructions>` as instruction text, not a wake target
+    const targetedCompact = computeGroupDraftAudience(
+      '@墨墨 ＠momo-pro /compact 保留与 @Reviewer 的接口契约结论',
+      MEMBERS,
+      { kind: 'all' },
+    )
+    expect(targetedCompact).toEqual({
+      isCompact: true,
+      compactInstructions: '保留与 @Reviewer 的接口契约结论',
+      explicitMention: true,
+      everyone: false,
+      botIds: ['bot_1', 'bot_2'],
+    })
+
+    expect(parseGroupCompactCommand('@墨墨 /compact 仅留结论', MEMBERS)).toEqual({
+      isCompact: true,
+      instructions: '仅留结论',
+    })
 
     expect(parseGroupCompactCommand('/compactNow')).toEqual({
       isCompact: false,

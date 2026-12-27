@@ -48,7 +48,7 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
     const templates = [
       {
         id: 'daily_chief',
-        category: 'daily',
+        category: 'collaboration',
         name: '首席日常助理',
         line: '统筹日程、待办事项与跨天跟进',
         purpose: '统筹你的日常优先事项、跨天待办与信息简报，能自己动手查资料做表，也能派子任务并盯到闭环。',
@@ -77,7 +77,7 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
       },
       {
         id: 'code_steward',
-        category: 'coding',
+        category: 'engineering',
         name: '研发项目管家',
         line: '跨项目代码巡检、Worktree 派工与验收',
         purpose: '管理代码仓库研发事项，自动派独立 worktree 子代理改动并验收测试。',
@@ -539,7 +539,7 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await createDialog.getByRole('button', { name: '模板' }).click()
   const tplDialog = page.getByRole('dialog', { name: 'Bot 模板库' })
   await expect(tplDialog).toBeVisible()
-  await tplDialog.getByRole('button', { name: '日常与效率' }).click()
+  await tplDialog.getByRole('button', { name: 'AI 协作' }).click()
   await expect(tplDialog.getByText('默认关闭', { exact: true })).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('01-bot-templates-modal.png') })
 

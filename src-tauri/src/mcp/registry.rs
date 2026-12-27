@@ -20,7 +20,7 @@ pub use kivio_tools::mcp::registry::{
     eligible_mcp_servers, extract_mcp_app_resource, file_mutation_tool_result,
     find_runtime_mcp_server, list_server_tools, list_skill_tool_defs,
     mcp_server_is_runtime_eligible, mcp_server_tool_enabled, read_file_tool_result,
-    select_warmup_servers, skill_runtime_tools_enabled, tools_from_mcp,
+    select_warmup_servers, shell_tool_result, skill_runtime_tools_enabled, tools_from_mcp,
     unavailable_mcp_servers_note, web_fetch_configured, web_search_configured,
     web_search_provider_configured, CliImportScan, CliMcpGroup, ConnectorToolInfo,
     EnabledToolCatalog, McpAppLoadedResource, McpImportResult, McpListToolsResult, McpTestResult,
@@ -55,6 +55,7 @@ pub struct NativeToolContext<'a> {
     pub mcp_server_ids: &'a [String],
     pub approval_policy: &'a str,
     pub interactive_host: bool,
+    pub allow_secret_env: bool,
     pub(crate) vault_environment: &'a [(String, String)],
     pub(crate) vault_redactions: Option<&'a crate::bots::vault::VaultRedactions>,
 }
@@ -84,6 +85,7 @@ impl<'a> NativeToolContext<'a> {
                 bot.effective_approval(ctx.approval_policy)
             }),
             interactive_host: ctx.interactive_host,
+            allow_secret_env: ctx.allow_secret_env,
             vault_environment: ctx.vault_environment,
             vault_redactions: ctx.vault_redactions,
         }
@@ -1168,6 +1170,7 @@ mod tests {
                 vault_environment: &[],
                 vault_redactions: None,
                 interactive_host: false,
+                allow_secret_env: true,
             };
             state.runtime_injections.queue(
                 &native.conversation_id,

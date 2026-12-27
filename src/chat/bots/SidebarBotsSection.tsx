@@ -898,7 +898,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
       if (!(await confirmAndDeleteBotGroup(group, zh))) return
       await refreshBotsSnapshot()
       if (activeGroupRoute?.groupId === group.id) {
-        onConversationDeleted?.(currentConversationId ?? '')
+        onConversationDeleted?.(group.id)
       }
     } catch (err) {
       notifyError(botErrorMessage(err))
@@ -1144,7 +1144,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                           <input
                             ref={groupRenameInputRef}
                             type="text"
-                            maxLength={80}
+                            maxLength={64}
                             value={groupRenameDraft}
                             onChange={(e) => setGroupRenameDraft(e.target.value)}
                             onBlur={() => void commitRenameGroup(group)}
@@ -1667,7 +1667,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
         }}
         onDeleted={(deletedId) => {
           if (activeGroupRoute?.groupId === deletedId) {
-            onConversationDeleted?.(currentConversationId ?? '')
+            onConversationDeleted?.(deletedId)
           }
         }}
       />

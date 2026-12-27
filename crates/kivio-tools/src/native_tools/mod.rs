@@ -29,9 +29,9 @@ pub use shell::find_git_bash;
 pub use shell::{
     apply_plugin_bin_path, bash_foreground_timeout_ms, bash_output, bash_output_with_outcome,
     build_shell_command, kill_background, kill_process_group, list_background,
-    run_captured_command, run_command, run_command_shell_hint, run_command_with_outcome,
-    BackgroundCommand, BackgroundCommandStatus, CapturedCommand, ShellToolOutcome,
-    BG_CMD_LOG_PREFIX, DEFAULT_BASH_OUTPUT_WAIT_MS,
+    run_captured_command, run_command, run_command_shell_hint, run_command_with_exit_outcome,
+    run_command_with_outcome, BackgroundCommand, BackgroundCommandStatus, CapturedCommand,
+    ShellToolOutcome, BG_CMD_LOG_PREFIX, DEFAULT_BASH_OUTPUT_WAIT_MS,
 };
 
 use std::{

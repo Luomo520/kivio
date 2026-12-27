@@ -33,6 +33,7 @@ pub struct SummaryOptions {
     pub capabilities: Option<ModelCapabilities>,
     pub metadata: RequestMetadata,
     pub automatic: bool,
+    pub custom_instructions: Option<String>,
 }
 impl SummaryOptions {
     pub fn new(provider_id: impl Into<String>, model: impl Into<String>, window: usize) -> Self {
@@ -50,6 +51,7 @@ impl SummaryOptions {
                 ..RequestMetadata::default()
             },
             automatic: true,
+            custom_instructions: None,
         }
     }
 }

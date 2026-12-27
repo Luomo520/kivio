@@ -661,6 +661,20 @@ describe('summarizeToolGroup', () => {
       text: 'Consult an advisor',
       icon: 'advisor',
     })
+    expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'code_exec', source: 'native' })])).toMatchObject({
+      text: 'Run code',
+      icon: 'codeExec',
+    })
+    expect(summarizeToolGroup(
+      [toolSegment('t1', 1, 'c1'), toolSegment('t2', 2, 'c2')],
+      [
+        tool({ id: 'c1', name: 'code_exec', source: 'native' }),
+        tool({ id: 'c2', name: 'code_exec', source: 'native' }),
+      ],
+    )).toMatchObject({
+      text: 'Run 2 scripts',
+      icon: 'codeExec',
+    })
     expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'kivio_inspect', source: 'native' })])).toMatchObject({
       text: 'Configure Kivio',
       icon: 'config',

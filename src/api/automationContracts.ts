@@ -1,4 +1,4 @@
-import type { BotPeerRequestStatus } from './botContracts'
+import type { BotAvatar, BotPeerRequestStatus } from './botContracts'
 
 export const AUTOMATION_SCHEMA_VERSION = 1
 
@@ -38,13 +38,57 @@ export interface HotkeyData {
 export type AgentRuntimeKind = 'builtin' | 'chat' | 'external' | 'bot'
 
 export type BotNodeMode = 'inline' | 'handoff'
+export type BotOutputFormat = 'text' | 'json'
 
 export interface BotNodeData {
   botId: string
+  environmentId?: string
+  environmentLabel?: string
+  botName?: string
+  botAvatar?: BotAvatar
+  botColor?: string
   mode?: BotNodeMode
   prompt: string
   subject?: string
   newTopic?: boolean
+  silenceOnNoUpdate?: boolean
+  outputFormat?: BotOutputFormat
+  outputSchema?: string
+}
+
+export interface AutomationBotRef {
+  botId: string
+  environmentId?: string | null
+  environmentLabel?: string | null
+  botName?: string | null
+  botAvatar?: BotAvatar | null
+  botColor?: string | null
+}
+
+export interface AutomationPeerBotEntry {
+  id: string
+  slug?: string
+  name: string
+  paused: boolean
+  homeConversationId?: string | null
+  avatar?: BotAvatar | null
+  color?: string | null
+  soulSummary?: string | null
+}
+
+export interface AutomationLinkedEnvironmentBots {
+  environmentId: string
+  label: string
+  status: 'reachable' | 'unreachable' | string
+  urls?: string[]
+  error?: string
+  bots: AutomationPeerBotEntry[]
+}
+
+export interface AutomationPeerBotsSnapshot {
+  localEnvironmentId?: string | null
+  localLabel?: string | null
+  environments: AutomationLinkedEnvironmentBots[]
 }
 
 export type AgentSlot = 'runtime' | 'context' | 'tool' | 'skill'
@@ -187,6 +231,7 @@ export interface AutomationMeta {
   triggerType: string | null
   triggerDetail?: string | null
   botIds?: string[]
+  botRefs?: AutomationBotRef[]
   updatedAt: string
   lastRunStatus?: AutomationRunStatus | string | null
   lastRunAt?: string | null

@@ -1219,6 +1219,22 @@ async fn request_tool_approval_card<R: crate::host::Runtime>(
             always: true,
         };
     }
+    struct ApprovalCardGuard<'a, R: crate::host::Runtime> {
+        app: &'a AppHandle<R>,
+        state: &'a AppState,
+        interaction_id: &'a str,
+        active: bool,
+    }
+    impl<R: crate::host::Runtime> Drop for ApprovalCardGuard<'_, R> {
+        fn drop(&mut self) {
+            if self.active {
+                self.state
+                    .chat_interactions()
+                    .cancel_tool_approval(self.interaction_id);
+                withdraw_tool_confirm(self.app, self.interaction_id);
+            }
+        }
+    }
     let rx = state.chat_interactions().begin_scoped_tool_approval(
         interaction_id,
         conversation_id,
@@ -1240,25 +1256,26 @@ async fn request_tool_approval_card<R: crate::host::Runtime>(
             sensitivity: if remember { "sensitive" } else { "once" }.to_string(),
         },
     );
+    let mut card_guard = ApprovalCardGuard {
+        app,
+        state,
+        interaction_id,
+        active: true,
+    };
     // 墙钟超时会把晚到的「允许」变成 Codex 的 `Rejected("rejected by user")`：卡片撤了，
     // 点允许是空操作。原生 CLI 一直等到用户点或取消，这里对齐。
     let result = tokio::select! {
         result = rx => result,
         _ = wait_for_chat_cancel(state, conversation_id, generation) => {
-            state.chat_interactions().cancel_tool_approval(interaction_id);
-            withdraw_tool_confirm(app, interaction_id);
             return crate::chat::interaction_state::ToolApprovalOutcome::default();
         }
     };
     match result {
-        Ok(value) => value,
-        Err(_) => {
-            state
-                .chat_interactions()
-                .cancel_tool_approval(interaction_id);
-            withdraw_tool_confirm(app, interaction_id);
-            crate::chat::interaction_state::ToolApprovalOutcome::default()
+        Ok(value) => {
+            card_guard.active = false;
+            value
         }
+        Err(_) => crate::chat::interaction_state::ToolApprovalOutcome::default(),
     }
 }
 
@@ -1419,6 +1436,27 @@ pub(super) struct ToolApprovalSummary {
 }
 
 pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolApprovalSummary {
+    let mut summary = format_tool_approval_summary_inner(record);
+    if let Some(script_desc) = record
+        .structured_content
+        .as_ref()
+        .and_then(|value| value.get(crate::chat::code_exec::APPROVAL_SCRIPT_DESCRIPTION_KEY))
+        .and_then(Value::as_str)
+        .map(strip_control_chars)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let prefix = format!("[脚本: {}]", truncate_chars(&script_desc, 120));
+        summary.detail = if summary.detail.is_empty() {
+            prefix
+        } else {
+            format!("{prefix} {}", summary.detail)
+        };
+    }
+    summary
+}
+
+fn format_tool_approval_summary_inner(record: &ToolCallRecord) -> ToolApprovalSummary {
     let parsed = serde_json::from_str::<Value>(&record.arguments).ok();
     let nested_input = parsed
         .as_ref()
@@ -1844,5 +1882,64 @@ mod batch_a_tests {
                 summary.detail
             );
         }
+    }
+
+    #[test]
+    fn code_exec_approval_summary_prepends_script_description() {
+        let mut record: ToolCallRecord = serde_json::from_value(serde_json::json!({
+            "id": "sub_1",
+            "name": "write",
+            "arguments": serde_json::json!({"path": "src/app.rs", "content": "ok"}).to_string(),
+            "status": "pending",
+        }))
+        .unwrap();
+        record.structured_content = Some(serde_json::json!({
+            (crate::chat::code_exec::APPROVAL_SCRIPT_DESCRIPTION_KEY): "Refactor all handlers"
+        }));
+        let summary = format_tool_approval_summary(&record);
+        assert_eq!(summary.target.as_deref(), Some("src/app.rs"));
+        assert!(
+            summary.detail.starts_with("[脚本: Refactor all handlers] "),
+            "unexpected summary detail: {}",
+            summary.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_approval_card_future_withdraws_pending_entry_via_raii_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::host::AppHandle::new(dir.path().to_path_buf());
+        app.manage(crate::state::test_app_state());
+        let state = app.state::<AppState>();
+        let generation = state.chat_runtime().begin_generation("conv_raii_drop");
+        let record: ToolCallRecord = serde_json::from_value(serde_json::json!({
+            "id": "call_raii",
+            "name": "bash",
+            "arguments": r#"{"command":"echo hi"}"#,
+            "status": "pending",
+        }))
+        .unwrap();
+        let interaction_id = "approval_raii_drop_1";
+        let fut = super::request_tool_approval_card(
+            &app,
+            &state,
+            "conv_raii_drop",
+            "run_raii",
+            generation,
+            &record,
+            interaction_id,
+            true,
+            None,
+        );
+        let mut fut = Box::pin(fut);
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        // Dropping the pending approval future MUST cancel the pending entry automatically (no zombie card!).
+        drop(fut);
+        assert!(
+            !state
+                .chat_interactions()
+                .cancel_tool_approval(interaction_id),
+            "RAII Drop guard must have already removed the pending approval entry"
+        );
     }
 }

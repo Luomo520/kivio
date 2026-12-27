@@ -1,5 +1,12 @@
-use std::{fs, io::ErrorKind, path::Path, sync::LazyLock};
+use std::{
+    collections::HashSet,
+    fs,
+    io::ErrorKind,
+    path::Path,
+    sync::{Arc, LazyLock},
+};
 
+use aho_corasick::{AhoCorasick, MatchKind};
 use base64::{engine::general_purpose, Engine};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -285,84 +292,140 @@ pub fn environment_in(dir: &Path, bot_id: &str) -> Result<VaultEnvironment, Stri
 #[derive(Default, Clone)]
 pub struct VaultRedactions {
     patterns: Vec<(Vec<u8>, Vec<u8>)>,
+    automaton: Option<Arc<AhoCorasick>>,
+    ac_replacements: Arc<[Vec<u8>]>,
 }
 
 impl VaultRedactions {
     pub fn new<'a>(secrets: impl IntoIterator<Item = (String, &'a str)>) -> Self {
         let mut redactions = Self::default();
         for (name, value) in secrets {
-            if value.chars().take(6).count() < 6 {
-                continue;
-            }
-            let component =
-                url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>();
-            let percent = component
-                .replace('+', "%20")
-                .replace('*', "%2A")
-                .replace("%7E", "~");
-            let mut variants = vec![value.to_owned(), component, percent];
-            let escaped = serde_json::to_string(value).expect("serialize string");
-            variants.push(escaped[1..escaped.len() - 1].to_owned());
-            for variant in variants[1..].to_vec() {
-                let mut bytes = variant.into_bytes();
-                let mut cursor = 0;
-                while cursor + 2 < bytes.len() {
-                    if bytes[cursor] == b'%' {
-                        bytes[cursor + 1..cursor + 3].make_ascii_lowercase();
-                        cursor += 3;
-                    } else {
-                        cursor += 1;
-                    }
-                }
-                variants.push(String::from_utf8(bytes).expect("URL encoding is ASCII"));
-            }
-            for engine in [
-                general_purpose::STANDARD,
-                general_purpose::STANDARD_NO_PAD,
-                general_purpose::URL_SAFE,
-                general_purpose::URL_SAFE_NO_PAD,
-            ] {
-                variants.push(engine.encode(value));
-                // Keep only sextets made entirely of secret bits. Adjacent bytes
-                // may belong to any prefix or suffix when a larger string is encoded.
-                if value.len() >= 8 {
-                    for offset in [1, 2] {
-                        let mut aligned = vec![0; offset];
-                        aligned.extend_from_slice(value.as_bytes());
-                        let encoded = engine.encode(aligned);
-                        let start = (offset * 8usize).div_ceil(6);
-                        let end = ((offset + value.len()) * 8) / 6;
-                        variants.push(encoded[start..end].to_owned());
-                    }
-                }
-            }
             let marker = format!("[REDACTED:{name}]").into_bytes();
-            for variant in variants {
-                redactions
-                    .patterns
-                    .push((variant.into_bytes(), marker.clone()));
+            redactions.push_secret_variants(value, &marker, false);
+        }
+        redactions.rebuild();
+        redactions
+    }
+
+    fn push_secret_variants(&mut self, value: &str, marker: &[u8], include_short_raw: bool) {
+        if value.is_empty() {
+            return;
+        }
+        if value.chars().take(6).count() < 6 {
+            if include_short_raw {
+                self.patterns
+                    .push((value.as_bytes().to_vec(), marker.to_vec()));
+            }
+            return;
+        }
+        let component = url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>();
+        let percent = component
+            .replace('+', "%20")
+            .replace('*', "%2A")
+            .replace("%7E", "~");
+        let mut variants = vec![value.to_owned(), component, percent];
+        let escaped = serde_json::to_string(value).expect("serialize string");
+        variants.push(escaped[1..escaped.len() - 1].to_owned());
+        for variant in variants[1..].to_vec() {
+            let mut bytes = variant.into_bytes();
+            let mut cursor = 0;
+            while cursor + 2 < bytes.len() {
+                if bytes[cursor] == b'%' {
+                    bytes[cursor + 1..cursor + 3].make_ascii_lowercase();
+                    cursor += 3;
+                } else {
+                    cursor += 1;
+                }
+            }
+            variants.push(String::from_utf8(bytes).expect("URL encoding is ASCII"));
+        }
+        for engine in [
+            general_purpose::STANDARD,
+            general_purpose::STANDARD_NO_PAD,
+            general_purpose::URL_SAFE,
+            general_purpose::URL_SAFE_NO_PAD,
+        ] {
+            variants.push(engine.encode(value));
+            // Keep only sextets made entirely of secret bits. Adjacent bytes
+            // may belong to any prefix or suffix when a larger string is encoded.
+            if value.len() >= 8 {
+                for offset in [1, 2] {
+                    let mut aligned = vec![0; offset];
+                    aligned.extend_from_slice(value.as_bytes());
+                    let encoded = engine.encode(aligned);
+                    let start = (offset * 8usize).div_ceil(6);
+                    let end = ((offset + value.len()) * 8) / 6;
+                    variants.push(encoded[start..end].to_owned());
+                }
             }
         }
-        redactions
-            .patterns
-            .sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
-        redactions.patterns.dedup_by(|(a, _), (b, _)| a == b);
-        redactions
+        for variant in variants {
+            if !variant.is_empty() {
+                self.patterns.push((variant.into_bytes(), marker.to_vec()));
+            }
+        }
+    }
+
+    fn rebuild(&mut self) {
+        self.patterns.retain(|(value, _)| !value.is_empty());
+        self.patterns
+            .sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        self.patterns.dedup_by(|(a, _), (b, _)| a == b);
+
+        if self.patterns.is_empty() {
+            self.automaton = None;
+            self.ac_replacements = Arc::from([]);
+            return;
+        }
+
+        // Preserve idempotency when input already contains redaction markers (even if a secret
+        // value happens to be a substring of `[REDACTED:KIVIO_SECRET_...]`) by registering each
+        // distinct marker as a self-replacing pattern before secret variants.
+        let mut seen_markers = HashSet::new();
+        let mut ac_patterns: Vec<&[u8]> = Vec::with_capacity(self.patterns.len() + 4);
+        let mut ac_replacements: Vec<Vec<u8>> = Vec::with_capacity(self.patterns.len() + 4);
+        for (_, marker) in &self.patterns {
+            if (marker.starts_with(b"[REDACTED:KIVIO_SECRET_")
+                || marker.as_slice() == b"[redacted]")
+                && seen_markers.insert(marker.as_slice())
+            {
+                ac_patterns.push(marker.as_slice());
+                ac_replacements.push(marker.clone());
+            }
+        }
+        for (value, marker) in &self.patterns {
+            ac_patterns.push(value.as_slice());
+            ac_replacements.push(marker.clone());
+        }
+
+        let ac = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(&ac_patterns)
+            .expect("build vault redaction automaton");
+        self.automaton = Some(Arc::new(ac));
+        self.ac_replacements = Arc::from(ac_replacements);
     }
 
     pub fn extend(&mut self, other: Self) {
+        if other.patterns.is_empty() {
+            return;
+        }
         self.patterns.extend(other.patterns);
-        self.patterns
-            .sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
+        self.rebuild();
+    }
+
+    /// Adds an extra literal secret (plus its URL/JSON/Base64 variants when `>= 6` chars)
+    /// redacted as `[redacted]`. Useful for host tokens like `playwright_extension_token`.
+    pub fn with_extra_secret(&mut self, value: &str) -> &mut Self {
+        if !value.is_empty() {
+            self.push_secret_variants(value, b"[redacted]", true);
+            self.rebuild();
+        }
+        self
     }
 
     pub fn with_playwright_token(mut self, token: &str) -> Self {
-        if !token.is_empty() {
-            self.patterns
-                .push((token.as_bytes().to_vec(), b"[redacted]".to_vec()));
-            self.patterns
-                .sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
-        }
+        self.with_extra_secret(token);
         self
     }
 
@@ -413,33 +476,22 @@ impl VaultRedactions {
     }
 
     pub fn redact(&self, text: &str) -> String {
-        if self.patterns.is_empty() {
+        let Some(ac) = self.automaton.as_ref() else {
+            return text.to_owned();
+        };
+        let bytes = text.as_bytes();
+        let mut iter = ac.find_iter(bytes).peekable();
+        if iter.peek().is_none() {
             return text.to_owned();
         }
-        let mut output = Vec::with_capacity(text.len());
-        let bytes = text.as_bytes();
-        let mut offset = 0;
-        while offset < bytes.len() {
-            let rest = &bytes[offset..];
-            if rest.starts_with(b"[REDACTED:KIVIO_SECRET_") {
-                let marker = self
-                    .patterns
-                    .iter()
-                    .find_map(|(_, marker)| rest.starts_with(marker).then_some(marker));
-                if let Some(marker) = marker {
-                    output.extend_from_slice(marker);
-                    offset += marker.len();
-                    continue;
-                }
-            }
-            if let Some((len, marker)) = self.match_at(rest) {
-                output.extend_from_slice(marker);
-                offset += len;
-            } else {
-                output.push(bytes[offset]);
-                offset += 1;
-            }
+        let mut output = Vec::with_capacity(bytes.len());
+        let mut last = 0;
+        for mat in iter {
+            output.extend_from_slice(&bytes[last..mat.start()]);
+            output.extend_from_slice(&self.ac_replacements[mat.pattern().as_usize()]);
+            last = mat.end();
         }
+        output.extend_from_slice(&bytes[last..]);
         String::from_utf8(output).expect("redaction preserves UTF-8")
     }
 }
@@ -556,5 +608,52 @@ mod tests {
             redactions.redact(&text),
             "[REDACTED:KIVIO_SECRET_DEMO] [REDACTED:KIVIO_SECRET_DEMO] [REDACTED:KIVIO_SECRET_DEMO] [REDACTED:KIVIO_SECRET_DEMO] [REDACTED:KIVIO_SECRET_DEMO] Ab/c tiny [REDACTED:KIVIO_SECRET_OVERLAP]",
         );
+    }
+
+    #[test]
+    fn vault_redaction_is_idempotent_and_supports_extra_secret_variants() {
+        let mut redactions = VaultRedactions::new([
+            ("KIVIO_SECRET_INNER".into(), "SECRET_INNER"),
+            ("KIVIO_SECRET_PREFIX".into(), "token_abc"),
+            ("KIVIO_SECRET_LONGER".into(), "token_abcdef"),
+        ]);
+        redactions.with_extra_secret("pw-ext-token/9988");
+
+        let sample = format!(
+            "a=SECRET_INNER b=token_abcdef c=token_abc d=pw-ext-token/9988 e={} f=pw-ext-token%2F9988",
+            general_purpose::STANDARD.encode("pw-ext-token/9988")
+        );
+        let once = redactions.redact(&sample);
+        assert_eq!(
+            once,
+            "a=[REDACTED:KIVIO_SECRET_INNER] b=[REDACTED:KIVIO_SECRET_LONGER] c=[REDACTED:KIVIO_SECRET_PREFIX] d=[redacted] e=[redacted] f=[redacted]"
+        );
+        // Second pass must never corrupt existing markers even when secret matches a substring of its marker.
+        assert_eq!(redactions.redact(&once), once);
+    }
+
+    #[test]
+    fn vault_redaction_handles_extend_and_large_linear_scan() {
+        let mut base = VaultRedactions::new([("KIVIO_SECRET_BASE".into(), "base-secret-token")]);
+        let secret_vals: Vec<(String, String)> = (0..40)
+            .map(|i| {
+                (
+                    format!("KIVIO_SECRET_K{i}"),
+                    format!("super-secret-value-{i:04}-xyz"),
+                )
+            })
+            .collect();
+        base.extend(VaultRedactions::new(
+            secret_vals.iter().map(|(k, v)| (k.clone(), v.as_str())),
+        ));
+        let mut large = "alpha beta gamma delta\n".repeat(12_000);
+        large.push_str("super-secret-value-0039-xyz");
+        large.push_str(" base-secret-token");
+        large.push_str(&" trailing data".repeat(2_000));
+        let redacted = base.redact(&large);
+        assert!(!redacted.contains("super-secret-value-0039-xyz"));
+        assert!(!redacted.contains("base-secret-token"));
+        assert!(redacted.contains("[REDACTED:KIVIO_SECRET_K39]"));
+        assert!(redacted.contains("[REDACTED:KIVIO_SECRET_BASE]"));
     }
 }

@@ -137,14 +137,8 @@ impl ChatToolDefinition {
                 && !crate::host::host().tool_requires_approval(settings, self),
             checkpoint_before_dispatch: self.source == "native" && self.name == "task",
             speculative: self.source == "native" && self.name == "task",
-            argument_limit: (self.openai_tool_name() == "present_artifacts")
-                .then_some(PRESENT_ARTIFACTS_ARGUMENTS_MAX_CHARS),
-            argument_limit_error: (self.openai_tool_name() == "present_artifacts").then(|| {
-                format!(
-                    "{} arguments are too large. Pass only artifact_ids or paths; never file contents, base64, or data URLs.",
-                    self.name
-                )
-            }),
+            argument_limit: None,
+            argument_limit_error: None,
         }
     }
 
@@ -252,6 +246,37 @@ impl ChatToolDefinition {
         if !self.read_only_actions().is_empty() {
             self.annotations
                 .get_or_insert_with(|| serde_json::json!({}))["kivioReadOnlyMode"] = mode.into();
+            if self.source == "native" {
+                match self.name.as_str() {
+                    "automation" => {
+                        self.description =
+                            "Inspect Kivio workflow graphs and run history (read-only: list, get, runs)."
+                                .into();
+                        if let Some(props) = self
+                            .input_schema
+                            .get_mut("properties")
+                            .and_then(serde_json::Value::as_object_mut)
+                        {
+                            props.retain(|key, _| {
+                                matches!(key.as_str(), "action" | "id" | "run_id")
+                            });
+                        }
+                    }
+                    "schedule" => {
+                        self.description =
+                            "List scheduled tasks in this conversation (read-only: action=list)."
+                                .into();
+                        if let Some(props) = self
+                            .input_schema
+                            .get_mut("properties")
+                            .and_then(serde_json::Value::as_object_mut)
+                        {
+                            props.retain(|key, _| key == "action");
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -764,48 +789,55 @@ pub fn native_html_preview_tool() -> ChatToolDefinition {
     native_html_tool("html_preview")
 }
 
-/// `present_artifacts` only takes id/path strings. Models sometimes dump
-/// base64 or file contents into the argument stream; abort past this.
-pub const PRESENT_ARTIFACTS_ARGUMENTS_MAX_CHARS: usize = 8_192;
+pub const TOOL_SEARCH_NAME: &str = "tool_search";
+pub const TOOL_CALL_NAME: &str = "tool_call";
 
-pub fn native_present_artifacts_tool() -> ChatToolDefinition {
+pub fn native_tool_search_tool() -> ChatToolDefinition {
     ChatToolDefinition {
-        id: "native__present_artifacts".to_string(),
-        name: "present_artifacts".to_string(),
-        description: "Optionally show files during the turn (preview) or register them in Works (prepare), up to 16 files. Ordinary replies can link directly to local paths or existing IDs without this tool. Registered references: [label](artifact:art_ID) for files, ![description](artifact:art_ID) for images. Pass only paths or IDs. Never send contents/bytes/base64/data URLs. Example: {\"artifact_ids\":[\"art_…\"],\"mode\":\"preview\"}".to_string(),
+        id: "native__tool_search".to_string(),
+        name: TOOL_SEARCH_NAME.to_string(),
+        description: "Search on-demand builtin or MCP tools by name, server, or keyword and return their full descriptions and input JSON schemas.".to_string(),
         source: "native".to_string(),
         server_id: None,
         server_name: Some("Kivio".to_string()),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
-                "artifact_ids": {
-                    "type": "array",
-                    "description": "Exact returned `art_…` IDs; never placeholders. Omit/[] for local paths. Generated files use IDs, not invented paths.",
-                    "items": { "type": "string", "minLength": 1 },
-                    "minItems": 0,
-                    "maxItems": 16
-                },
-                "paths": {
-                    "type": "array",
-                    "description": "Existing files read/written; obtains art_ IDs. Omit/[] for ID-only selection; never select the same file both ways.",
-                    "items": { "type": "string", "minLength": 1 },
-                    "minItems": 0,
-                    "maxItems": 16
-                },
-                "mode": {
+                "query": {
                     "type": "string",
-                    "enum": ["prepare", "preview"],
-                    "description": "prepare (default): register files in Works. preview: show files immediately when the user requests a preview or needs to choose."
-                },
-                "caption": {
-                    "type": "string",
-                    "description": "Optional plain-text caption.",
-                    "maxLength": 300
+                    "description": "Tool name, MCP server name, or capability keywords (empty lists all on-demand tools)."
                 }
             },
-            // 不用顶层 anyOf 表达“二选一必填”：grok/Vertex/Anthropic 都会拒或需剥离，
-            // call_present_artifacts 在运行时校验，模型侧靠 description 提示即可。
+            "required": ["query"],
+            "additionalProperties": false
+        }),
+        sensitive: false,
+        annotations: None,
+        output_schema: None,
+    }
+}
+
+pub fn native_tool_call_tool() -> ChatToolDefinition {
+    ChatToolDefinition {
+        id: "native__tool_call".to_string(),
+        name: TOOL_CALL_NAME.to_string(),
+        description: "Execute an on-demand builtin or MCP tool by exact name with a JSON object of arguments matching its input schema.".to_string(),
+        source: "native".to_string(),
+        server_id: None,
+        server_name: Some("Kivio".to_string()),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Exact tool name (e.g. `html_render`, `schedule`, or `mcp__server__tool`)."
+                },
+                "arguments": {
+                    "type": "object",
+                    "description": "JSON object arguments matching the target tool's input schema."
+                }
+            },
+            "required": ["name", "arguments"],
             "additionalProperties": false
         }),
         sensitive: false,
@@ -1203,7 +1235,6 @@ pub fn default_list_native_builtin_tool_defs(
         defs.push(native_bash_output_tool());
         defs.push(native_kill_background_tool());
     }
-    defs.push(native_present_artifacts_tool());
     defs.push(native_html_render_tool());
     defs.push(native_html_preview_tool());
     if native.read_file {
@@ -1378,34 +1409,8 @@ mod tests {
     }
 
     #[test]
-    fn present_artifacts_tool_tells_model_to_pass_ids_only() {
-        let def = native_present_artifacts_tool();
-        assert!(
-            def.description
-                .contains(r#"{"artifact_ids":["art_…"],"mode":"preview"}"#),
-            "{}",
-            def.description
-        );
-        assert!(def.description.contains("base64"), "{}", def.description);
-        assert!(
-            def.input_schema["properties"]["artifact_ids"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("`art_…`"),
-        );
-        assert!(def.input_schema["properties"]["caption"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("plain-text"),);
-    }
-
-    #[test]
     fn image_tool_unused_sources_allow_empty_arrays() {
-        for tool in [
-            native_read_file_tool(),
-            native_present_artifacts_tool(),
-            mixer_generate_image_tool(),
-        ] {
+        for tool in [native_read_file_tool(), mixer_generate_image_tool()] {
             for field in ["artifact_ids", "paths"] {
                 let minimum = tool.input_schema["properties"][field]["minItems"]
                     .as_u64()

@@ -148,11 +148,14 @@ pub struct CommandOutput {
     pub stderr: String,
     pub stdout_offloaded: bool,
     pub stderr_offloaded: bool,
+    pub stdout_log_path: Option<PathBuf>,
+    pub stderr_log_path: Option<PathBuf>,
 }
 
 pub struct PipeOutput {
     pub text: String,
     pub offloaded: bool,
+    pub offloaded_path: Option<PathBuf>,
 }
 
 pub async fn capture_pipe<R: tokio::io::AsyncRead + Unpin>(
@@ -187,6 +190,7 @@ pub async fn capture_pipe<R: tokio::io::AsyncRead + Unpin>(
         return Ok(PipeOutput {
             text,
             offloaded: false,
+            offloaded_path: None,
         });
     }
     let path = std::env::temp_dir().join(format!("kivio-bash-{}.log", uuid::Uuid::new_v4()));
@@ -250,6 +254,7 @@ pub async fn capture_pipe<R: tokio::io::AsyncRead + Unpin>(
         Ok(PipeOutput {
             text: tail.into_owned(),
             offloaded: false,
+            offloaded_path: None,
         })
     } else {
         cleanup.0 = None;
@@ -264,6 +269,7 @@ pub async fn capture_pipe<R: tokio::io::AsyncRead + Unpin>(
         Ok(PipeOutput {
             text: format!("[full output: {lines} lines, {total} bytes — complete log saved to {}]\n{omission}{tail}", path.display()),
             offloaded: true,
+            offloaded_path: Some(path),
         })
     }
 }
@@ -326,6 +332,8 @@ pub async fn run_foreground(
             status_code: status.code(),
             stdout_offloaded: stdout.offloaded,
             stderr_offloaded: stderr.offloaded,
+            stdout_log_path: stdout.offloaded_path,
+            stderr_log_path: stderr.offloaded_path,
             stdout: stdout.text,
             stderr: stderr.text,
         })

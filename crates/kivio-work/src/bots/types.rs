@@ -182,50 +182,6 @@ fn default_stale_days() -> u32 {
     5
 }
 
-/// Single-connector slot per Bot (1 Bot <-> at most 1 external IM connector instance).
-/// Secrets are never stored here or in the Bot home folder; only `credential_ref` is kept.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum BotConnectorKind {
-    Feishu,
-    Wechat,
-    Telegram,
-    Slack,
-    Discord,
-    WebhookCustom,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum BotConnectorSessionRouting {
-    HomeChat,
-    PerExternalThread,
-}
-
-impl Default for BotConnectorSessionRouting {
-    fn default() -> Self {
-        Self::HomeChat
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct BotConnectorSlot {
-    pub kind: BotConnectorKind,
-    #[serde(default)]
-    pub enabled: bool,
-    pub display_name: String,
-    /// Reference to a credential in the local private JSON credentials directory.
-    #[serde(default)]
-    pub credential_ref: Option<String>,
-    #[serde(default)]
-    pub session_routing: BotConnectorSessionRouting,
-    #[serde(default)]
-    pub allowed_senders: Vec<String>,
-    #[serde(default = "default_true")]
-    pub require_approval_for_unknown: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BotToolPolicy {
@@ -283,8 +239,6 @@ pub struct Bot {
     pub items_stale_days: u32,
     #[serde(default)]
     pub items_seen_event_id: i64,
-    #[serde(default)]
-    pub connector: Option<BotConnectorSlot>,
     #[serde(default)]
     pub tool_policy: BotToolPolicy,
     #[serde(default)]
@@ -386,27 +340,18 @@ pub struct BotUpdateInput {
     pub tidy_up: Option<BotTidyUpConfig>,
     #[serde(default)]
     pub items_stale_days: Option<u32>,
-    /// `Some(Some(slot))` sets connector, `Some(None)` clears connector, `None` leaves unchanged.
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub connector: Option<Option<BotConnectorSlot>>,
     #[serde(default)]
     pub tool_policy: Option<BotToolPolicy>,
-}
-
-fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BotTemplateCategory {
-    Daily,
-    Coding,
+    Collaboration,
+    Engineering,
+    Research,
     Content,
+    Operations,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -443,6 +388,8 @@ pub struct BotTemplate {
     pub watches: String,
     pub does: String,
     pub reports: String,
+    #[serde(default)]
+    pub boundaries: Vec<String>,
     pub first_chat: String,
     pub mascot: String,
     pub color: String,
@@ -649,14 +596,9 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn bot_update_connector_distinguishes_omitted_null_and_value() {
-        let omitted: BotUpdateInput = serde_json::from_value(json!({ "name": "A" })).unwrap();
-        assert!(omitted.connector.is_none());
-
-        let cleared: BotUpdateInput = serde_json::from_value(json!({ "connector": null })).unwrap();
-        assert_eq!(cleared.connector, Some(None));
-
-        let assigned: BotUpdateInput = serde_json::from_value(json!({
+    fn legacy_connector_fields_are_smoothly_ignored_on_deserialization() {
+        let update: BotUpdateInput = serde_json::from_value(json!({
+            "name": "Legacy Patch",
             "connector": {
                 "kind": "feishu",
                 "enabled": true,
@@ -667,7 +609,33 @@ mod tests {
             }
         }))
         .unwrap();
-        assert!(matches!(assigned.connector, Some(Some(_))));
+        assert_eq!(update.name.as_deref(), Some("Legacy Patch"));
+
+        let cleared: BotUpdateInput = serde_json::from_value(json!({
+            "name": "Cleared",
+            "connector": null
+        }))
+        .unwrap();
+        assert_eq!(cleared.name.as_deref(), Some("Cleared"));
+
+        let bot: Bot = serde_json::from_value(json!({
+            "id": "bot_old",
+            "slug": "old",
+            "name": "Old Bot",
+            "avatar": { "kind": "mascot", "id": "seahorse" },
+            "color": "#1d6bf0",
+            "homeConversationId": null,
+            "runtime": { "followDefault": true, "agentRuntime": { "kind": "builtin" } },
+            "connector": {
+                "kind": "feishu",
+                "enabled": true,
+                "displayName": "Feishu"
+            },
+            "createdAt": 1,
+            "updatedAt": 1
+        }))
+        .unwrap();
+        assert_eq!(bot.id, "bot_old");
     }
 
     #[test]

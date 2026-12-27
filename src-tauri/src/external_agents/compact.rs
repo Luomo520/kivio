@@ -14,6 +14,15 @@ pub async fn request_external_compaction(
     state: &State<'_, AppState>,
     conversation: &mut Conversation,
 ) -> Result<ConversationContextState, String> {
+    request_external_compaction_with_instructions(app, state, conversation, None).await
+}
+
+pub async fn request_external_compaction_with_instructions(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    conversation: &mut Conversation,
+    custom_instructions: Option<&str>,
+) -> Result<ConversationContextState, String> {
     let agent_id = conversation
         .agent_runtime
         .external_agent_id
@@ -49,7 +58,11 @@ pub async fn request_external_compaction(
             );
         }
     }
-    run_external_cli_slash_command(app, state, conversation, compact_prompt)
+    let effective_prompt = match custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(extra) => format!("{compact_prompt} {extra}"),
+        None => compact_prompt.to_string(),
+    };
+    run_external_cli_slash_command(app, state, conversation, &effective_prompt)
         .await?
         .require_completed()?;
 

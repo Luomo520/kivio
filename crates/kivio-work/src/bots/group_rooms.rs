@@ -6,6 +6,7 @@
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::connector::should_suppress_outbound_reply;
@@ -290,6 +291,15 @@ pub struct BotGroupSendInput {
     pub revision: i64,
     pub message_id: String,
     pub text: String,
+    #[serde(default)]
+    pub operation_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemovedBotGroupCleanup {
+    pub retired_conversations: Vec<String>,
+    pub affected_group_ids: Vec<String>,
+    pub dissolved_group_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -391,9 +401,129 @@ pub(crate) fn init_group_room_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_bot_group_room_turns_conv
             ON bot_group_room_turns(conversation_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_bot_group_room_turns_status
-            ON bot_group_room_turns(status) WHERE status IN ('pending','waiting_paused','running');",
+            ON bot_group_room_turns(status) WHERE status IN ('pending','waiting_paused','running');
+
+        CREATE TABLE IF NOT EXISTS bot_group_operation_keys (
+            scope         TEXT NOT NULL,
+            caller_id     TEXT NOT NULL,
+            operation_key TEXT NOT NULL,
+            payload_hash  TEXT NOT NULL,
+            receipt_json  TEXT NOT NULL,
+            created_at    INTEGER NOT NULL,
+            PRIMARY KEY (scope, caller_id, operation_key)
+        );",
     )
     .map_err(sql_err)
+}
+
+fn normalize_operation_key(raw: Option<&str>) -> Result<Option<&str>, String> {
+    let Some(key) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if key.len() > 160 {
+        return Err("operation_key 长度不能超过 160 个字节".into());
+    }
+    Ok(Some(key))
+}
+
+fn payload_fingerprint(value: &Value) -> String {
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn lookup_group_operation_key(
+    conn: &Connection,
+    scope: &str,
+    caller_id: &str,
+    operation_key: &str,
+    expected_hash: &str,
+) -> Result<Option<String>, String> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT payload_hash, receipt_json
+             FROM bot_group_operation_keys
+             WHERE scope = ?1 AND caller_id = ?2 AND operation_key = ?3",
+            params![scope, caller_id, operation_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    match row {
+        Some((stored_hash, receipt_json)) if stored_hash == expected_hash => Ok(Some(receipt_json)),
+        Some(_) => {
+            Err("operation_key 已被不同参数的群聊请求占用，请为新请求更换 operation_key".into())
+        }
+        None => Ok(None),
+    }
+}
+
+const GROUP_OP_KEY_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+const GROUP_OP_KEY_MAX_ROWS: i64 = 4_000;
+
+fn record_group_operation_key(
+    conn: &Connection,
+    scope: &str,
+    caller_id: &str,
+    operation_key: &str,
+    payload_hash: &str,
+    receipt_json: &str,
+    now: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO bot_group_operation_keys (
+            scope, caller_id, operation_key, payload_hash, receipt_json, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            scope,
+            caller_id,
+            operation_key,
+            payload_hash,
+            receipt_json,
+            now
+        ],
+    )
+    .map_err(sql_err)?;
+    let cutoff = now.saturating_sub(GROUP_OP_KEY_TTL_SECS);
+    conn.execute(
+        "DELETE FROM bot_group_operation_keys WHERE created_at < ?1",
+        params![cutoff],
+    )
+    .map_err(sql_err)?;
+    conn.execute(
+        "DELETE FROM bot_group_operation_keys
+         WHERE rowid NOT IN (
+             SELECT rowid FROM bot_group_operation_keys
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?1
+         )",
+        params![GROUP_OP_KEY_MAX_ROWS],
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
+
+fn purge_group_operation_keys_for_callers(
+    conn: &Connection,
+    group_id: Option<&str>,
+    seat_conv_ids: &[String],
+) -> Result<(), String> {
+    if let Some(gid) = group_id {
+        conn.execute(
+            "DELETE FROM bot_group_operation_keys
+             WHERE scope = 'owner_post' AND caller_id = ?1",
+            params![gid],
+        )
+        .map_err(sql_err)?;
+    }
+    for cid in seat_conv_ids {
+        conn.execute(
+            "DELETE FROM bot_group_operation_keys
+             WHERE scope IN ('peer_send', 'peer_reply') AND caller_id = ?1",
+            params![cid],
+        )
+        .map_err(sql_err)?;
+    }
+    Ok(())
 }
 
 fn validate_group_name(raw: &str) -> Result<String, String> {
@@ -757,6 +887,78 @@ fn latest_room_sequence_conn(
     .map_err(sql_err)
 }
 
+fn fit_context_entry_to_budget(entry: &Value, max_bytes: usize) -> Option<String> {
+    let encoded = serde_json::to_string(entry).ok()?;
+    if encoded.len() <= max_bytes {
+        return Some(encoded);
+    }
+    let obj = entry.as_object()?;
+    let raw_text = obj.get("text")?.as_str()?;
+    let mut shell = obj.clone();
+    shell.insert("text".into(), Value::String(String::new()));
+    let overhead = serde_json::to_string(&Value::Object(shell.clone()))
+        .ok()?
+        .len();
+    if max_bytes <= overhead + 12 {
+        return None;
+    }
+    let mut cap = max_bytes - overhead;
+    for _ in 0..10 {
+        let trimmed = truncate_utf8_tail(raw_text, cap);
+        if trimmed.is_empty() {
+            return None;
+        }
+        shell.insert("text".into(), Value::String(trimmed));
+        let candidate = serde_json::to_string(&Value::Object(shell.clone())).ok()?;
+        if candidate.len() <= max_bytes {
+            return Some(candidate);
+        }
+        let excess = candidate.len() - max_bytes;
+        let next_cap = cap.saturating_sub(excess.max(cap / 4).max(8));
+        if next_cap == cap || next_cap < 8 {
+            return None;
+        }
+        cap = next_cap;
+    }
+    None
+}
+
+fn pack_context_entries_to_budget(
+    entries: &[Value],
+    must_keep_tail: usize,
+    max_bytes: usize,
+) -> String {
+    if entries.is_empty() || max_bytes < 32 {
+        return "[]".to_string();
+    }
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 2usize; // '[' and ']'
+    for (rev_idx, entry) in entries.iter().rev().enumerate() {
+        let comma = usize::from(!kept.is_empty());
+        let remaining = max_bytes.saturating_sub(used + comma);
+        if remaining < 32 {
+            break;
+        }
+        let encoded = serde_json::to_string(entry).unwrap_or_else(|_| "null".into());
+        if encoded.len() <= remaining {
+            used += comma + encoded.len();
+            kept.push(encoded);
+        } else if kept.is_empty() || rev_idx < must_keep_tail || remaining >= 192 {
+            if let Some(trimmed) = fit_context_entry_to_budget(entry, remaining) {
+                used += comma + trimmed.len();
+                kept.push(trimmed);
+            }
+            if rev_idx >= must_keep_tail {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    kept.reverse();
+    format!("[{}]", kept.join(","))
+}
+
 /// Builds the UTF-8 byte-bounded `<quoted_room_history>` JSON array of unseen posts & peer replies
 /// since `seat` last spoke in this room/thread.
 fn build_incremental_context_json(
@@ -834,24 +1036,8 @@ fn build_incremental_context_json(
         must_keep_tail = 1;
     }
 
-    if entries.is_empty() {
-        return "[]".to_string();
-    }
-
     let budget = max_context_bytes.max(512);
-    let mut kept: Vec<String> = Vec::new();
-    let mut used = 2usize; // '[' and ']'
-    for (rev_idx, entry) in entries.iter().rev().enumerate() {
-        let encoded = serde_json::to_string(entry).unwrap_or_else(|_| "null".into());
-        let add = encoded.len() + usize::from(!kept.is_empty());
-        if used + add > budget && rev_idx >= must_keep_tail {
-            break;
-        }
-        used += add;
-        kept.push(encoded);
-    }
-    kept.reverse();
-    format!("[{}]", kept.join(","))
+    pack_context_entries_to_budget(&entries, must_keep_tail, budget)
 }
 
 pub fn format_group_turn_prompt(
@@ -894,6 +1080,8 @@ pub fn format_group_turn_prompt(
         MAX_GROUP_PROMPT_UTF8_BYTES.saturating_sub(header.len() + mid.len() + safe_body.len());
     let safe_ctx = if context_json.len() <= remaining_for_ctx {
         context_json.to_string()
+    } else if let Ok(entries) = serde_json::from_str::<Vec<Value>>(context_json) {
+        pack_context_entries_to_budget(&entries, 1, remaining_for_ctx)
     } else {
         "[]".to_string()
     };
@@ -1028,7 +1216,7 @@ impl BotStore {
         let next_bots = input
             .bot_ids
             .as_deref()
-            .map(|ids| validate_group_roster(self, ids, 1))
+            .map(|ids| validate_group_roster(self, ids, 2))
             .transpose()?;
 
         self.with_conn(|conn| {
@@ -1147,7 +1335,40 @@ impl BotStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_err)?;
-            for (index, id) in ordered_ids.iter().enumerate() {
+            let existing_ids: Vec<String> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id FROM bot_group_rooms
+                         ORDER BY sidebar_order ASC, created_at DESC",
+                    )
+                    .map_err(sql_err)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(sql_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(sql_err)?;
+                rows
+            };
+            if existing_ids.is_empty() {
+                tx.commit().map_err(sql_err)?;
+                return Ok(());
+            }
+            let existing_set: std::collections::HashSet<&str> =
+                existing_ids.iter().map(String::as_str).collect();
+            let mut mentioned = std::collections::HashSet::new();
+            let mut final_ids = Vec::with_capacity(existing_ids.len());
+            for raw in ordered_ids {
+                let id = raw.trim();
+                if existing_set.contains(id) && mentioned.insert(id.to_string()) {
+                    final_ids.push(id.to_string());
+                }
+            }
+            for id in existing_ids {
+                if !mentioned.contains(&id) {
+                    final_ids.push(id);
+                }
+            }
+            for (index, id) in final_ids.iter().enumerate() {
                 tx.execute(
                     "UPDATE bot_group_rooms SET sidebar_order = ?1 WHERE id = ?2",
                     params![index as i64, id],
@@ -1255,6 +1476,7 @@ impl BotStore {
                 params![group_id, thread_id],
             )
             .map_err(sql_err)?;
+            purge_group_operation_keys_for_callers(&tx, None, &conv_ids)?;
             room.revision += 1;
             room.updated_at = now_secs();
             save_room_conn(&tx, &room)?;
@@ -1275,13 +1497,18 @@ impl BotStore {
                 params![group_id],
             )
             .map_err(sql_err)?;
+            purge_group_operation_keys_for_callers(&tx, Some(group_id), &conv_ids)?;
             tx.commit().map_err(sql_err)?;
             Ok(conv_ids)
         })
     }
 
-    /// Retires a deleted Bot from every group room and thread without destroying the rooms.
-    pub fn remove_bot_from_all_group_rooms(&self, bot_id: &str) -> Result<Vec<String>, String> {
+    /// Retires a deleted Bot from every group room and thread; dissolves any group room left with
+    /// fewer than 2 active members so zombie groups never remain in the database or sidebar.
+    pub fn remove_bot_from_all_group_rooms(
+        &self,
+        bot_id: &str,
+    ) -> Result<RemovedBotGroupCleanup, String> {
         self.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1300,14 +1527,15 @@ impl BotStore {
                 .map_err(sql_err)?;
             drop(stmt);
 
-            let mut retired = Vec::new();
+            let mut cleanup = RemovedBotGroupCleanup::default();
             let now = now_secs();
             for mut room in rooms {
                 let mut touched = false;
+                let mut room_retired: Vec<String> = Vec::new();
                 room.members.retain(|m| {
                     if m.bot_id == bot_id {
                         touched = true;
-                        retired.push(m.conversation_id.clone());
+                        room_retired.push(m.conversation_id.clone());
                         if !room.former_conversation_ids.contains(&m.conversation_id) {
                             room.former_conversation_ids.push(m.conversation_id.clone());
                         }
@@ -1320,7 +1548,7 @@ impl BotStore {
                     thread.members.retain(|m| {
                         if m.bot_id == bot_id {
                             touched = true;
-                            retired.push(m.conversation_id.clone());
+                            room_retired.push(m.conversation_id.clone());
                             if !thread
                                 .former_conversation_ids
                                 .contains(&m.conversation_id)
@@ -1336,20 +1564,47 @@ impl BotStore {
                     });
                 }
                 if touched {
-                    if let BotGroupReplyMode::Bot {
-                        bot_id: ref default_id,
-                    } = room.reply_mode
-                    {
-                        if default_id == bot_id {
-                            room.reply_mode = BotGroupReplyMode::Mentions;
+                    cleanup.affected_group_ids.push(room.id.clone());
+                    if room.members.len() < 2 {
+                        // Dissolve zombie group (< 2 active members) and retire every seat conversation.
+                        for cid in room.all_conversation_ids() {
+                            if !room_retired.contains(&cid) {
+                                room_retired.push(cid);
+                            }
+                        }
+                        tx.execute(
+                            "DELETE FROM bot_group_rooms WHERE id = ?1",
+                            params![room.id],
+                        )
+                        .map_err(sql_err)?;
+                        purge_group_operation_keys_for_callers(
+                            &tx,
+                            Some(&room.id),
+                            &room_retired,
+                        )?;
+                        cleanup.dissolved_group_ids.push(room.id.clone());
+                    } else {
+                        if let BotGroupReplyMode::Bot {
+                            bot_id: ref default_id,
+                        } = room.reply_mode
+                        {
+                            if default_id == bot_id {
+                                room.reply_mode = BotGroupReplyMode::Mentions;
+                            }
+                        }
+                        purge_group_operation_keys_for_callers(&tx, None, &room_retired)?;
+                        room.revision += 1;
+                        room.updated_at = now;
+                        save_room_conn(&tx, &room)?;
+                    }
+                    for cid in room_retired {
+                        if !cleanup.retired_conversations.contains(&cid) {
+                            cleanup.retired_conversations.push(cid);
                         }
                     }
-                    room.revision += 1;
-                    room.updated_at = now;
-                    save_room_conn(&tx, &room)?;
                 }
             }
-            for cid in &retired {
+            for cid in &cleanup.retired_conversations {
                 tx.execute(
                     "UPDATE bot_group_room_turns
                      SET status = 'revoked', completed_at = COALESCE(completed_at, ?1)
@@ -1359,7 +1614,7 @@ impl BotStore {
                 .map_err(sql_err)?;
             }
             tx.commit().map_err(sql_err)?;
-            Ok(retired)
+            Ok(cleanup)
         })
     }
 
@@ -1403,6 +1658,13 @@ impl BotStore {
         if message_id.is_empty() || message_id.len() > 128 {
             return Err("无效的消息 ID".into());
         }
+        let op_key = normalize_operation_key(input.operation_key.as_deref())?;
+        let tid_norm = normalize_thread_id(input.thread_id.as_deref());
+        let post_payload_hash = payload_fingerprint(&json!({
+            "group_id": input.group_id,
+            "thread_id": tid_norm,
+            "text": trimmed_text,
+        }));
         let all_bots = self.list_bots();
 
         self.with_conn(|conn| {
@@ -1410,10 +1672,25 @@ impl BotStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_err)?;
 
+            if let Some(key) = op_key {
+                if let Some(stored_receipt) = lookup_group_operation_key(
+                    &tx,
+                    "owner_post",
+                    &input.group_id,
+                    key,
+                    &post_payload_hash,
+                )? {
+                    let existing_id: String =
+                        serde_json::from_str(&stored_receipt).map_err(sql_err)?;
+                    if let Some(existing) = load_message_conn(&tx, &existing_id)? {
+                        return Ok((existing, Vec::new()));
+                    }
+                }
+            }
+
             if let Some(existing) = load_message_conn(&tx, message_id)? {
                 if existing.group_id != input.group_id
-                    || existing.thread_id.as_deref()
-                        != normalize_thread_id(input.thread_id.as_deref())
+                    || existing.thread_id.as_deref() != tid_norm
                     || existing.text != trimmed_text
                 {
                     return Err("消息 ID 已被不同的群聊请求占用".into());
@@ -1439,6 +1716,7 @@ impl BotStore {
                         .map(|b| NamedMember {
                             id: b.id.clone(),
                             name: b.name.clone(),
+                            slug: Some(b.slug.clone()),
                         })
                 })
                 .collect();
@@ -1572,6 +1850,17 @@ impl BotStore {
 
             let saved = load_message_conn(&tx, message_id)?
                 .ok_or_else(|| "读取刚保存的群消息失败".to_string())?;
+            if let Some(key) = op_key {
+                record_group_operation_key(
+                    &tx,
+                    "owner_post",
+                    &input.group_id,
+                    key,
+                    &post_payload_hash,
+                    &serde_json::to_string(message_id).map_err(sql_err)?,
+                    now,
+                )?;
+            }
             tx.commit().map_err(sql_err)?;
             Ok((saved, deliveries))
         })
@@ -1763,6 +2052,7 @@ impl BotStore {
                         .map(|b| NamedMember {
                             id: b.id.clone(),
                             name: b.name.clone(),
+                            slug: Some(b.slug.clone()),
                         })
                 })
                 .collect();
@@ -2002,6 +2292,7 @@ impl BotStore {
                         .map(|b| NamedMember {
                             id: b.id.clone(),
                             name: b.name.clone(),
+                            slug: Some(b.slug.clone()),
                         })
                 })
                 .collect();
@@ -2077,7 +2368,7 @@ impl BotStore {
                         serde_json::to_string(&handoff_author).map_err(sql_err)?,
                         serde_json::to_string(&handoff_kind).map_err(sql_err)?,
                         format!("继续协作：@{} 接力发言", target_bot.name),
-                        handoff_msg_id,
+                        msg.root_request_id,
                         0,
                         now,
                     ],
@@ -2139,6 +2430,7 @@ impl BotStore {
     }
 
     /// Structured in-group `bot_send(action="send")` from one group seat to another seat in the same room.
+    #[allow(clippy::too_many_arguments)]
     pub fn commit_in_group_peer_send(
         &self,
         caller_conversation_id: &str,
@@ -2147,12 +2439,14 @@ impl BotStore {
         subject: &str,
         body: &str,
         forbid_outside_destination: bool,
+        operation_key: Option<&str>,
     ) -> Result<(Value, Option<PreparedGroupTurnDelivery>), String> {
         if forbid_outside_destination {
             return Err(
                 "群聊席位内的协作须留在本群房间内，请勿传 new_topic=true 或指定群外话题 ID".into(),
             );
         }
+        let op_key = normalize_operation_key(operation_key)?;
         let binding = self
             .find_group_seat_by_conversation(caller_conversation_id)?
             .ok_or_else(|| "当前会话不在任何活跃群聊席位中".to_string())?;
@@ -2178,11 +2472,30 @@ impl BotStore {
             })?;
         let caller_bot = self.get_bot(&binding.seat.bot_id)?;
         let all_bots = self.list_bots();
+        let op_payload_hash = payload_fingerprint(&json!({
+            "to": target_bot.id,
+            "purpose": purpose,
+            "subject": subject.trim(),
+            "body": body.trim(),
+        }));
 
         self.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_err)?;
+
+            if let Some(key) = op_key {
+                if let Some(stored) = lookup_group_operation_key(
+                    &tx,
+                    "peer_send",
+                    caller_conversation_id,
+                    key,
+                    &op_payload_hash,
+                )? {
+                    let receipt: Value = serde_json::from_str(&stored).map_err(sql_err)?;
+                    return Ok((receipt, None));
+                }
+            }
 
             // Locate caller's most recent turn in this seat to inherit root_request_id & hop, and mark `mailed`.
             let caller_turn: Option<(String, String, i64, u32, String)> = tx
@@ -2267,15 +2580,24 @@ impl BotStore {
                     ],
                 )
                 .map_err(sql_err)?;
+                let paused_receipt = json!({
+                    "status": "paused_hop_limit",
+                    "groupId": binding.room.id,
+                    "message": "本轮群内自动协作已达 6 轮上限，已在群聊中生成「继续协作」确认卡等待主人点击继续。"
+                });
+                if let Some(key) = op_key {
+                    record_group_operation_key(
+                        &tx,
+                        "peer_send",
+                        caller_conversation_id,
+                        key,
+                        &op_payload_hash,
+                        &serde_json::to_string(&paused_receipt).map_err(sql_err)?,
+                        now,
+                    )?;
+                }
                 tx.commit().map_err(sql_err)?;
-                return Ok((
-                    json!({
-                        "status": "paused_hop_limit",
-                        "groupId": binding.room.id,
-                        "message": "本轮群内自动协作已达 6 轮上限，已在群聊中生成「继续协作」确认卡等待主人点击继续。"
-                    }),
-                    None,
-                ));
+                return Ok((paused_receipt, None));
             }
 
             let ask_msg_id = format!("gpeer_{}", Uuid::new_v4().simple());
@@ -2289,6 +2611,7 @@ impl BotStore {
                         .map(|b| NamedMember {
                             id: b.id.clone(),
                             name: b.name.clone(),
+                            slug: Some(b.slug.clone()),
                         })
                 })
                 .collect();
@@ -2381,17 +2704,29 @@ impl BotStore {
             .map_err(sql_err)?;
 
             let _ = caller_op_id;
+            let receipt = json!({
+                "messageId": ask_msg_id,
+                "operationId": woken_op_id,
+                "groupId": binding.room.id,
+                "toBotId": target_bot.id,
+                "toBotName": target_bot.name,
+                "delivery": if waiting_paused { "waiting_paused" } else { "pending" },
+                "next": "请求已投递到本群队友席位，可结束当前回合并等待房间唤醒。"
+            });
+            if let Some(key) = op_key {
+                record_group_operation_key(
+                    &tx,
+                    "peer_send",
+                    caller_conversation_id,
+                    key,
+                    &op_payload_hash,
+                    &serde_json::to_string(&receipt).map_err(sql_err)?,
+                    now,
+                )?;
+            }
             tx.commit().map_err(sql_err)?;
             Ok((
-                json!({
-                    "messageId": ask_msg_id,
-                    "operationId": woken_op_id,
-                    "groupId": binding.room.id,
-                    "toBotId": target_bot.id,
-                    "toBotName": target_bot.name,
-                    "delivery": if waiting_paused { "waiting_paused" } else { "pending" },
-                    "next": "请求已投递到本群队友席位，可结束当前回合并等待房间唤醒。"
-                }),
+                receipt,
                 Some(PreparedGroupTurnDelivery {
                     group_id: binding.room.id,
                     thread_id: tid_opt,
@@ -2408,23 +2743,73 @@ impl BotStore {
         })
     }
 
-    /// Structured in-group `bot_send(action="reply", reply_to="gpeer_*")` waking the asking seat.
+    /// Structured in-group `bot_send(action="reply", reply_to="gpeer_*")` waking the asking seat,
+    /// or recording a silent progress/acknowledgement receipt without waking the asker.
     pub fn commit_in_group_peer_reply(
         &self,
         caller_conversation_id: &str,
         reply_to_message_id: &str,
         body: &str,
+        reply_kind: Option<&str>,
+        operation_key: Option<&str>,
     ) -> Result<(Value, Option<PreparedGroupTurnDelivery>), String> {
+        let op_key = normalize_operation_key(operation_key)?;
+        let normalized_kind = match reply_kind.map(str::trim).filter(|s| !s.is_empty()) {
+            None => "answer".to_string(),
+            Some(raw) => {
+                let lower = raw.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "answer"
+                        | "completed"
+                        | "follow_up"
+                        | "needs_input"
+                        | "correction"
+                        | "blocked"
+                        | "failed"
+                        | "progress"
+                        | "acknowledged"
+                        | "accepted"
+                ) {
+                    lower
+                } else {
+                    return Err(format!("不支持的群聊回复类型 kind: {raw}"));
+                }
+            }
+        };
+        let is_silent = matches!(
+            normalized_kind.as_str(),
+            "progress" | "acknowledged" | "accepted"
+        );
         let binding = self
             .find_group_seat_by_conversation(caller_conversation_id)?
             .ok_or_else(|| "当前会话不在活跃群聊席位中".to_string())?;
         let replier_bot = self.get_bot(&binding.seat.bot_id)?;
         let all_bots = self.list_bots();
+        let op_payload_hash = payload_fingerprint(&json!({
+            "reply_to": reply_to_message_id,
+            "kind": normalized_kind,
+            "body": body.trim(),
+        }));
 
         self.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_err)?;
+
+            if let Some(key) = op_key {
+                if let Some(stored) = lookup_group_operation_key(
+                    &tx,
+                    "peer_reply",
+                    caller_conversation_id,
+                    key,
+                    &op_payload_hash,
+                )? {
+                    let receipt: Value = serde_json::from_str(&stored).map_err(sql_err)?;
+                    return Ok((receipt, None));
+                }
+            }
+
             let ask_msg = load_message_conn(&tx, reply_to_message_id)?
                 .ok_or_else(|| "引用的同群请求消息不存在".to_string())?;
             if ask_msg.group_id != binding.room.id || ask_msg.thread_id != binding.thread_id {
@@ -2432,6 +2817,7 @@ impl BotStore {
             }
             let BotGroupMessageKind::PeerAsk {
                 from_bot_id: asker_bot_id,
+                to_bot_id: expected_replier_bot_id,
                 subject,
                 ..
             } = &ask_msg.kind
@@ -2439,10 +2825,18 @@ impl BotStore {
                 return Err("引用的消息不是同群提问/移交请求".into());
             };
 
-            // Attach `peer_answer` onto the replier's turn on `ask_msg` and mark `mailed` so `@Asker` doesn't double-wake.
+            if replier_bot.id != *expected_replier_bot_id {
+                return Err("只有该同群请求的收件数字员工可以回复此请求".into());
+            }
+
+            let now = now_secs();
+
+            // Attach `peer_answer` onto the replier's turn on `ask_msg`.
+            // For silent receipts (`progress` / `acknowledged` / `accepted`), record progress without
+            // marking `mailed` or waking the asker so no redundant turn loop is triggered.
             if let Some(replier_turn) = ask_msg.turns.iter().find(|t| t.bot_id == replier_bot.id) {
                 let mut mailed = replier_turn.mailed.clone();
-                if !mailed.contains(asker_bot_id) {
+                if !is_silent && !mailed.contains(asker_bot_id) {
                     mailed.push(asker_bot_id.clone());
                 }
                 let combined_answer = match replier_turn.peer_answer.as_deref() {
@@ -2462,23 +2856,71 @@ impl BotStore {
                 .map_err(sql_err)?;
             }
 
+            if is_silent {
+                let silent_receipt = json!({
+                    "status": "recorded_silent",
+                    "kind": normalized_kind,
+                    "silent": true,
+                    "groupId": binding.room.id,
+                    "replyTo": reply_to_message_id,
+                    "toBotId": asker_bot_id,
+                });
+                if let Some(key) = op_key {
+                    record_group_operation_key(
+                        &tx,
+                        "peer_reply",
+                        caller_conversation_id,
+                        key,
+                        &op_payload_hash,
+                        &serde_json::to_string(&silent_receipt).map_err(sql_err)?,
+                        now,
+                    )?;
+                }
+                tx.commit().map_err(sql_err)?;
+                return Ok((silent_receipt, None));
+            }
+
             let seats = binding
                 .room
                 .active_members(binding.thread_id.as_deref())?
                 .to_vec();
             let Some(asker_seat) = seats.iter().find(|s| &s.bot_id == asker_bot_id).cloned() else {
+                let receipt =
+                    json!({ "status": "recorded_asker_left", "groupId": binding.room.id });
+                if let Some(key) = op_key {
+                    record_group_operation_key(
+                        &tx,
+                        "peer_reply",
+                        caller_conversation_id,
+                        key,
+                        &op_payload_hash,
+                        &serde_json::to_string(&receipt).map_err(sql_err)?,
+                        now,
+                    )?;
+                }
                 tx.commit().map_err(sql_err)?;
-                return Ok((json!({ "status": "recorded_asker_left" }), None));
+                return Ok((receipt, None));
             };
             if asker_seat.stopped_through_sequence >= ask_msg.root_sequence {
+                let receipt = json!({ "status": "recorded_stopped", "groupId": binding.room.id });
+                if let Some(key) = op_key {
+                    record_group_operation_key(
+                        &tx,
+                        "peer_reply",
+                        caller_conversation_id,
+                        key,
+                        &op_payload_hash,
+                        &serde_json::to_string(&receipt).map_err(sql_err)?,
+                        now,
+                    )?;
+                }
                 tx.commit().map_err(sql_err)?;
-                return Ok((json!({ "status": "recorded_stopped" }), None));
+                return Ok((receipt, None));
             }
             let asker_bot = self.get_bot(asker_bot_id)?;
             let next_hop = ask_msg.hop.saturating_add(1);
             let tid_opt = binding.thread_id.clone();
             let tid_db = thread_db_key(tid_opt.as_deref());
-            let now = now_secs();
 
             if next_hop > MAX_AUTO_HOPS {
                 let pause_id = format!("pause:reply:{}", Uuid::new_v4().simple());
@@ -2516,8 +2958,23 @@ impl BotStore {
                     ],
                 )
                 .map_err(sql_err)?;
+                let paused_receipt = json!({
+                    "status": "paused_hop_limit",
+                    "groupId": binding.room.id
+                });
+                if let Some(key) = op_key {
+                    record_group_operation_key(
+                        &tx,
+                        "peer_reply",
+                        caller_conversation_id,
+                        key,
+                        &op_payload_hash,
+                        &serde_json::to_string(&paused_receipt).map_err(sql_err)?,
+                        now,
+                    )?;
+                }
                 tx.commit().map_err(sql_err)?;
-                return Ok((json!({ "status": "paused_hop_limit" }), None));
+                return Ok((paused_receipt, None));
             }
 
             let wake_msg_id = format!("greply_{}", Uuid::new_v4().simple());
@@ -2531,6 +2988,7 @@ impl BotStore {
                         .map(|b| NamedMember {
                             id: b.id.clone(),
                             name: b.name.clone(),
+                            slug: Some(b.slug.clone()),
                         })
                 })
                 .collect();
@@ -2611,15 +3069,28 @@ impl BotStore {
             )
             .map_err(sql_err)?;
 
+            let receipt = json!({
+                "messageId": wake_msg_id,
+                "operationId": woken_op_id,
+                "groupId": binding.room.id,
+                "toBotId": asker_bot.id,
+                "kind": normalized_kind,
+                "delivery": if waiting_paused { "waiting_paused" } else { "pending" }
+            });
+            if let Some(key) = op_key {
+                record_group_operation_key(
+                    &tx,
+                    "peer_reply",
+                    caller_conversation_id,
+                    key,
+                    &op_payload_hash,
+                    &serde_json::to_string(&receipt).map_err(sql_err)?,
+                    now,
+                )?;
+            }
             tx.commit().map_err(sql_err)?;
             Ok((
-                json!({
-                    "messageId": wake_msg_id,
-                    "operationId": woken_op_id,
-                    "groupId": binding.room.id,
-                    "toBotId": asker_bot.id,
-                    "delivery": if waiting_paused { "waiting_paused" } else { "pending" }
-                }),
+                receipt,
                 Some(PreparedGroupTurnDelivery {
                     group_id: binding.room.id,
                     thread_id: tid_opt,
@@ -2866,6 +3337,7 @@ mod tests {
                 revision: room.revision,
                 message_id: "post_1".into(),
                 text: "大家先把登录模块拆一下".into(),
+                operation_key: None,
             })
             .unwrap();
         assert_eq!(deliveries1.len(), 1);
@@ -2880,6 +3352,7 @@ mod tests {
                 revision: room.revision,
                 message_id: "post_1".into(),
                 text: "大家先把登录模块拆一下".into(),
+                operation_key: None,
             })
             .unwrap();
         assert_eq!(replayed.sequence, msg1.sequence);
@@ -2937,11 +3410,18 @@ mod tests {
             BotGroupMessageKind::AutoHopPaused { resumed: false, .. }
         ));
 
-        // Clicking "Continue" on the fuse card resumes with a fresh hop budget!
+        // Clicking "Continue" on the fuse card resumes with a fresh hop budget
+        // AND preserves the original human `root_request_id`!
         let resumed_deliveries = store
             .continue_paused_group_handoff(&room.id, &paused_card.id)
             .unwrap();
         assert_eq!(resumed_deliveries.len(), 1);
+        let page_after_resume = store
+            .read_group_room_page(&room.id, None, None, Some(30))
+            .unwrap();
+        let resumed_msg = page_after_resume.messages.last().unwrap();
+        assert_eq!(resumed_msg.root_request_id, msg1.id);
+        assert_eq!(resumed_msg.hop, 1);
 
         // 3. Sub-thread creation allocates independent fresh seat conversations
         let (room_with_thread, thread) = store
@@ -2961,6 +3441,7 @@ mod tests {
                 revision: room_with_thread.revision,
                 message_id: "t_post_1".into(),
                 text: "@架构师 评审支付重构".into(),
+                operation_key: None,
             })
             .unwrap();
         assert_eq!(thread_deliv.len(), 1);
@@ -2991,6 +3472,7 @@ mod tests {
                 revision: room.revision,
                 message_id: "p1".into(),
                 text: "@架构师 查一下前端构建配置".into(),
+                operation_key: None,
             })
             .unwrap();
         let a_seat_conv = room.members[0].conversation_id.clone();
@@ -3004,10 +3486,40 @@ mod tests {
                 "Vite 分包策略",
                 "请看下 vite.config.ts",
                 false,
+                Some("op-peer-send-1"),
             )
             .unwrap();
         assert!(peer_deliv.is_some());
         assert_eq!(receipt["toBotId"], b.id);
+
+        // Replaying same operation_key + same args returns cached receipt and zero duplicate deliveries
+        let (replay_receipt, replay_deliv) = store
+            .commit_in_group_peer_send(
+                &a_seat_conv,
+                "前端专家",
+                "question",
+                "Vite 分包策略",
+                "请看下 vite.config.ts",
+                false,
+                Some("op-peer-send-1"),
+            )
+            .unwrap();
+        assert_eq!(replay_receipt["messageId"], receipt["messageId"]);
+        assert!(replay_deliv.is_none());
+
+        // Same operation_key + different body returns conflict error
+        let conflict = store
+            .commit_in_group_peer_send(
+                &a_seat_conv,
+                "前端专家",
+                "question",
+                "Vite 分包策略",
+                "不同内容",
+                false,
+                Some("op-peer-send-1"),
+            )
+            .unwrap_err();
+        assert!(conflict.contains("operation_key"));
 
         // Now A finishes its turn AND mentions `@前端专家` in prose -> must NOT wake B a second time!
         let (_, extra_handoffs) = store
@@ -3024,5 +3536,267 @@ mod tests {
             extra_handoffs.is_empty(),
             "mailed peer must not be woken twice by prose @mention"
         );
+    }
+
+    #[test]
+    fn quoted_room_history_truncates_oversized_entry_instead_of_wiping_to_empty() {
+        let teammates = vec![
+            NamedMember {
+                id: "b1".into(),
+                name: "架构师".into(),
+                slug: Some("arch".into()),
+            },
+            NamedMember {
+                id: "b2".into(),
+                name: "前端专家".into(),
+                slug: Some("fe".into()),
+            },
+        ];
+        let huge_ctx_entry = json!([
+            {
+                "author": { "kind": "bot", "id": "b1", "name": "架构师" },
+                "text": format!("历史背景：{}", "核心接口字段定义与鉴权规则".repeat(400))
+            }
+        ])
+        .to_string();
+        let long_body = "需求说明：".to_string() + &"详细验收条件。".repeat(400);
+        let prompt = format_group_turn_prompt(
+            "研发群",
+            "前端专家",
+            &teammates,
+            &huge_ctx_entry,
+            "主人在群聊中发言",
+            "bgm_long",
+            &long_body,
+        );
+        assert!(prompt.len() <= MAX_GROUP_PROMPT_UTF8_BYTES);
+        let start =
+            prompt.find("<quoted_room_history>\n").unwrap() + "<quoted_room_history>\n".len();
+        let end = prompt.find("\n</quoted_room_history>").unwrap();
+        let ctx_slice = &prompt[start..end];
+        assert_ne!(
+            ctx_slice.trim(),
+            "[]",
+            "must keep truncated recent context instead of wiping to []"
+        );
+        let parsed: Vec<Value> = serde_json::from_str(ctx_slice).expect("valid json array");
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("核心接口字段定义"));
+    }
+
+    #[test]
+    fn peer_reply_enforces_recipient_identity_silent_kinds_and_operation_key_idempotency() {
+        let (_dir, store, a, b, c) = make_test_store();
+        let room = store
+            .create_group_room(
+                BotGroupCreateInput {
+                    name: "三人协作群".into(),
+                    bot_ids: vec![a.id.clone(), b.id.clone(), c.id.clone()],
+                    reply_mode: None,
+                },
+                |_| mint_group_seat_conversation_id(),
+            )
+            .unwrap();
+        let seat_a = room.members[0].conversation_id.clone();
+        let seat_b = room.members[1].conversation_id.clone();
+        let seat_c = room.members[2].conversation_id.clone();
+
+        let (ask_receipt, _) = store
+            .commit_in_group_peer_send(
+                &seat_a,
+                "前端专家",
+                "question",
+                "打包体积",
+                "帮忙核对主包大小",
+                false,
+                Some("op-ask-1"),
+            )
+            .unwrap();
+        let ask_id = ask_receipt["messageId"].as_str().unwrap().to_string();
+
+        // Wrong bot (C) MUST be rejected from impersonating B
+        let err = store
+            .commit_in_group_peer_reply(&seat_c, &ask_id, "我替他回答", Some("answer"), None)
+            .unwrap_err();
+        assert!(err.contains("收件数字员工"));
+
+        // Silent `progress` and `acknowledged` receipts record without waking A
+        let (ack_receipt, ack_deliv) = store
+            .commit_in_group_peer_reply(
+                &seat_b,
+                &ask_id,
+                "已收到，正在跑 bundle analyze",
+                Some("acknowledged"),
+                Some("op-ack-1"),
+            )
+            .unwrap();
+        assert_eq!(ack_receipt["silent"], true);
+        assert!(ack_deliv.is_none());
+
+        let (prog_receipt, prog_deliv) = store
+            .commit_in_group_peer_reply(
+                &seat_b,
+                &ask_id,
+                "已完成 80%",
+                Some("progress"),
+                Some("op-prog-1"),
+            )
+            .unwrap();
+        assert_eq!(prog_receipt["silent"], true);
+        assert!(prog_deliv.is_none());
+
+        // Real `answer` wakes A and respects `operation_key` idempotency
+        let (ans_receipt, ans_deliv) = store
+            .commit_in_group_peer_reply(
+                &seat_b,
+                &ask_id,
+                "主包 412 KB，符合预算",
+                Some("answer"),
+                Some("op-ans-1"),
+            )
+            .unwrap();
+        assert!(ans_deliv.is_some());
+        assert_eq!(ans_receipt["toBotId"], a.id);
+
+        let (ans_replay, ans_replay_deliv) = store
+            .commit_in_group_peer_reply(
+                &seat_b,
+                &ask_id,
+                "主包 412 KB，符合预算",
+                Some("answer"),
+                Some("op-ans-1"),
+            )
+            .unwrap();
+        assert_eq!(ans_replay["messageId"], ans_receipt["messageId"]);
+        assert!(ans_replay_deliv.is_none());
+    }
+
+    #[test]
+    fn owner_post_operation_key_and_reorder_and_zombie_group_dissolution() {
+        let (_dir, store, a, b, c) = make_test_store();
+        let r1 = store
+            .create_group_room(
+                BotGroupCreateInput {
+                    name: "群一".into(),
+                    bot_ids: vec![a.id.clone(), b.id.clone()],
+                    reply_mode: None,
+                },
+                |_| mint_group_seat_conversation_id(),
+            )
+            .unwrap();
+        let r2 = store
+            .create_group_room(
+                BotGroupCreateInput {
+                    name: "群二".into(),
+                    bot_ids: vec![a.id.clone(), b.id.clone(), c.id.clone()],
+                    reply_mode: None,
+                },
+                |_| mint_group_seat_conversation_id(),
+            )
+            .unwrap();
+        let r3 = store
+            .create_group_room(
+                BotGroupCreateInput {
+                    name: "群三".into(),
+                    bot_ids: vec![b.id.clone(), c.id.clone()],
+                    reply_mode: None,
+                },
+                |_| mint_group_seat_conversation_id(),
+            )
+            .unwrap();
+
+        // Owner post operation_key prevents duplicate posts even when client regenerates message_id
+        let (first_post, d1) = store
+            .commit_owner_group_post(BotGroupSendInput {
+                group_id: r1.id.clone(),
+                thread_id: None,
+                revision: r1.revision,
+                message_id: "bgm_op_1".into(),
+                text: "@架构师 幂等测试".into(),
+                operation_key: Some("owner-op-key-1".into()),
+            })
+            .unwrap();
+        assert_eq!(d1.len(), 1);
+        let (dedup_post, d2) = store
+            .commit_owner_group_post(BotGroupSendInput {
+                group_id: r1.id.clone(),
+                thread_id: None,
+                revision: r1.revision,
+                message_id: "bgm_op_2".into(),
+                text: "@架构师 幂等测试".into(),
+                operation_key: Some("owner-op-key-1".into()),
+            })
+            .unwrap();
+        assert_eq!(dedup_post.id, first_post.id);
+        assert!(d2.is_empty());
+
+        // Partial/duplicate reorder assigns contiguous non-negative order without negative collisions
+        store
+            .reorder_group_rooms(&[r1.id.clone(), r1.id.clone(), r3.id.clone()])
+            .unwrap();
+        let ordered = store.list_group_rooms().unwrap();
+        let ordered_ids: Vec<String> = ordered.iter().map(|r| r.id.clone()).collect();
+        assert_eq!(
+            ordered_ids,
+            vec![r1.id.clone(), r3.id.clone(), r2.id.clone()]
+        );
+        assert_eq!(
+            ordered.iter().map(|r| r.sidebar_order).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+
+        // Deleting bot A dissolves 2-member room r1 (left with 1 member < 2) while keeping 3-member r2 (2 left)
+        let cleanup = store.remove_bot_from_all_group_rooms(&a.id).unwrap();
+        assert_eq!(cleanup.dissolved_group_ids, vec![r1.id.clone()]);
+        assert!(store.get_group_room(&r1.id).is_err());
+        let r2_after = store.get_group_room(&r2.id).unwrap();
+        assert_eq!(r2_after.members.len(), 2);
+        assert_eq!(r2_after.reply_mode, BotGroupReplyMode::Mentions);
+
+        // Operation keys belonging to dissolved room r1 are cascade-cleaned; stale TTL keys are pruned
+        let remaining_r1_keys: i64 = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM bot_group_operation_keys WHERE caller_id = ?1",
+                    params![r1.id],
+                    |r| r.get(0),
+                )
+                .map_err(sql_err)
+            })
+            .unwrap();
+        assert_eq!(remaining_r1_keys, 0);
+
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO bot_group_operation_keys
+                     (scope, caller_id, operation_key, payload_hash, receipt_json, created_at)
+                     VALUES ('owner_post', ?1, 'ancient-key', 'h', '\"id\"', 1)",
+                    params![r2.id],
+                )
+                .map_err(sql_err)?;
+                record_group_operation_key(
+                    conn,
+                    "owner_post",
+                    &r2.id,
+                    "fresh-key",
+                    "h2",
+                    "\"id2\"",
+                    now_secs(),
+                )?;
+                let ancient_count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM bot_group_operation_keys WHERE operation_key = 'ancient-key'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(sql_err)?;
+                assert_eq!(ancient_count, 0);
+                Ok(())
+            })
+            .unwrap();
     }
 }

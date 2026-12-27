@@ -671,6 +671,23 @@ export function BotSettingsPanel({
                   </div>
                 </div>
               </SmoothCollapse>
+              {bot.tidyUp.lastError?.trim() && (
+                <div
+                  role="status"
+                  className="mt-2 rounded-lg border px-2.5 py-2 text-[11px] leading-relaxed text-[var(--danger)]"
+                  style={{
+                    borderColor: 'color-mix(in srgb, var(--danger) 28%, transparent)',
+                    background: 'color-mix(in srgb, var(--danger) 6%, transparent)',
+                  }}
+                >
+                  <div className="font-medium">
+                    {zh
+                      ? `上次整理失败${bot.tidyUp.consecutiveFailures > 0 ? `（连续失败 ${bot.tidyUp.consecutiveFailures} 次）` : ''}`
+                      : `Last tidy-up failed${bot.tidyUp.consecutiveFailures > 0 ? ` (${bot.tidyUp.consecutiveFailures} consecutive)` : ''}`}
+                  </div>
+                  <p className="mt-0.5 break-words opacity-90">{bot.tidyUp.lastError}</p>
+                </div>
+              )}
             </div>
 
             <div className="kv-bot-panel-row kv-bot-panel-row--top">
@@ -698,8 +715,15 @@ export function BotSettingsPanel({
         {/* 6. 外部消息渠道（1 Bot <-> N IM 渠道） */}
         <BotImSection botId={bot.id} lang={lang} />
 
-        {/* 6.5 本地安全凭据箱（Vault，0600 私有文件，零明文入上下文） */}
-        {!remoteWeb && <BotVaultSection botId={bot.id} active={active} lang={lang} />}
+        {/* 6.5 本地安全凭据箱（Vault，仅本地主宿主 + 内置运行时生效，0600 私有文件，零明文入上下文） */}
+        {canOpenLocalPath && (
+          <BotVaultSection
+            botId={bot.id}
+            active={active}
+            lang={lang}
+            usesBuiltinRuntime={usesBuiltinRuntime}
+          />
+        )}
 
         {/* 7. 独立家目录 */}
         <section>

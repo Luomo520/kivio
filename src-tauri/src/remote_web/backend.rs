@@ -2060,6 +2060,10 @@ async fn dispatch_direct_rust_command(
             crate::bots::commands::bots_open_home_chat(app, req_arg(&args, "botId", "bot_id")?)
                 .await,
         ),
+        "bots_new_home_chat" => ok_result(
+            crate::bots::commands::bots_new_home_chat(app, req_arg(&args, "botId", "bot_id")?)
+                .await,
+        ),
         "bots_create_topic_chat" => ok_result(
             crate::bots::commands::bots_create_topic_chat(
                 app,
@@ -2573,6 +2577,9 @@ async fn dispatch_direct_rust_command(
 
         // ── Automations ─────────────────────────────────────────────────────
         "automation_list" => ok_result(crate::automation::commands::automation_list(app).await),
+        "automation_peer_bots" => {
+            ok_result(crate::automation::commands::automation_peer_bots(app).await)
+        }
         "automation_get" => ok_result(
             crate::automation::commands::automation_get(app, req_arg(&args, "id", "id")?).await,
         ),

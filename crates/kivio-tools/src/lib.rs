@@ -13,6 +13,6 @@ pub mod self_config;
 pub mod skills;
 
 pub use host::{
-    install_host, McpEventSink, NativeToolMeta, SecretRedactor, SettingsMcpHost, ShellToolRuntime,
-    StandaloneToolsHost, ToolsHost,
+    install_host, McpEventSink, NativeToolMeta, NoSecretEnvShellRuntime, SecretRedactor,
+    SettingsMcpHost, ShellToolRuntime, StandaloneToolsHost, ToolsHost,
 };

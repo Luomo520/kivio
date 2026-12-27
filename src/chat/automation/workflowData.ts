@@ -81,6 +81,23 @@ export function workflowIssues(graph: Automation, english = false): ValidationIs
       if (!node.data.bot?.prompt?.trim()) {
         issue(say('填写给数字员工的指令或 {{output}}', 'Add instructions or {{output}} for this Bot'), 'warning')
       }
+      if (node.data.bot?.mode !== 'handoff' && node.data.bot?.outputFormat === 'json') {
+        const rawSchema = node.data.bot.outputSchema?.trim() ?? ''
+        if (rawSchema) {
+          if (new TextEncoder().encode(rawSchema).length > 8 * 1024) {
+            issue(say('JSON 输出结构定义不能超过 8 KB', 'JSON output schema exceeds 8 KiB limit'))
+          } else {
+            try {
+              const parsed = JSON.parse(rawSchema) as unknown
+              if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                issue(say('JSON 输出结构定义必须是合法的 JSON 对象（{ ... }）', 'JSON output schema must be a valid JSON object'))
+              }
+            } catch {
+              issue(say('JSON 输出结构定义必须是合法的 JSON 对象（{ ... }）', 'JSON output schema must be a valid JSON object'))
+            }
+          }
+        }
+      }
     }
     if (node.type === 'agent.runtime' && node.data.agent?.runtimeKind === 'bot' && !node.data.agent?.botId?.trim()) {
       issue(say('选择一个数字员工（Bot）', 'Select a Bot'))
@@ -135,6 +152,8 @@ export function localizeValidationIssue(issue: ValidationIssue, english = false)
     'agent.botId is empty; select a Bot for this runtime': '选择一个数字员工（Bot）',
     'bot.botId is empty; select a Bot for this step': '选择一个数字员工（Bot）',
     'bot.prompt is empty; add instructions or {{output}} for this Bot': '填写给数字员工的指令或 {{output}}',
+    'bot.outputSchema must be a valid JSON object': 'JSON 输出结构定义必须是合法的 JSON 对象（{ ... }）',
+    'bot.outputSchema exceeds 8 KiB limit': 'JSON 输出结构定义不能超过 8 KB',
   }
   if (exact[message]) return { ...issue, message: exact[message] }
 
@@ -154,6 +173,7 @@ export function localizeValidationIssue(issue: ValidationIssue, english = false)
     [/^duplicate switch case id '(.+)'$/, (id) => `分支条件 ID“${id}”重复`],
     [/^switch case '(.+)' has invalid op '(.+)'$/, (id, op) => `分支条件“${id}”使用了无效操作“${op}”`],
     [/^bot\.mode must be inline or handoff \(got '(.+)'\)$/, (mode) => `不支持的数字员工协作方式“${mode}”`],
+    [/^bot\.outputFormat must be text or json \(got '(.+)'\)$/, (fmt) => `不支持的输出格式“${fmt}”`],
   ]
   for (const [pattern, format] of patterns) {
     const match = message.match(pattern)

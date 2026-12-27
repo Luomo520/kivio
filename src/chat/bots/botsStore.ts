@@ -1,6 +1,13 @@
 import { useSyncExternalStore } from 'react'
-import { environmentReadScope, environmentView, requireCurrentView, subscribeEnvironmentView } from '../../api/environmentView'
-import { onRemoteBridgeTeardown } from '../../api/remoteBridge'
+import {
+  getBotsSnapshotSync,
+  isPendingBotsSnapshot,
+  refreshBotsSnapshot,
+  setBotsSnapshotLocal,
+  setBotsSnapshotTransform,
+  subscribeBotsSnapshot,
+} from '../../api/botsSnapshotCache'
+import { environmentView, requireCurrentView, subscribeEnvironmentView } from '../../api/environmentView'
 import { api } from '../../api/tauri'
 import { confirmDialog } from '../../components/dialogQueue'
 import type { BotRuntimeSelection, BotsSnapshot, BotSummary } from '../../api/botContracts'
@@ -152,48 +159,31 @@ export function botErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-// An accepted empty list and a host that has not answered yet are distinct.
-const pendingSnapshot: BotsSnapshot = { bots: [], groupRooms: [] }
-let currentSnapshot = pendingSnapshot
-const MAX_SESSION_BOTS_CACHE = 8
-const sessionBotsSnapshots = new Map<number, BotsSnapshot>()
-
-function rememberSessionBotsSnapshot(session: number, snapshot: BotsSnapshot) {
-  if (session <= 0) return
-  sessionBotsSnapshots.delete(session)
-  sessionBotsSnapshots.set(session, snapshot)
-  if (sessionBotsSnapshots.size > MAX_SESSION_BOTS_CACHE) {
-    sessionBotsSnapshots.delete(sessionBotsSnapshots.keys().next().value!)
-  }
+export {
+  getBotsSnapshotSync,
+  isPendingBotsSnapshot,
+  refreshBotsSnapshot,
+  setBotsSnapshotLocal,
 }
 
-// 事件订阅只注册一次
-let initialized = false
-let snapshotEpoch = 0
-let loadingPromise: Promise<BotsSnapshot> | null = null
-let refreshQueued = false
-const listeners = new Set<() => void>()
+setBotsSnapshotTransform(distinctBotLooks)
 
-function emit() {
-  for (const listener of listeners) {
+const handleSnapshotInitError = (err: unknown) => {
+  notifyError(botErrorMessage(err))
+}
+
+const pendingRuntimeListeners = new Set<() => void>()
+const pendingRuntimeWrites = new Map<string, { runtime: BotRuntimeSelection; saved: Promise<void> }>()
+
+function emitPendingRuntime() {
+  for (const listener of pendingRuntimeListeners) {
     listener()
   }
 }
 
-export function setBotsSnapshotLocal(next: BotsSnapshot) {
-  snapshotEpoch += 1
-  currentSnapshot = {
-    bots: distinctBotLooks(Array.isArray(next?.bots) ? next.bots : []),
-    groupRooms: Array.isArray(next?.groupRooms)
-      ? next.groupRooms
-      : (currentSnapshot.groupRooms ?? []),
-  }
-  rememberSessionBotsSnapshot(environmentReadScope(), currentSnapshot)
-  emit()
-}
-
 export function markBotActivitySeen(botId: string, seenEventId?: number) {
-  const target = currentSnapshot.bots.find((b) => b.id === botId)
+  const snapshot = getBotsSnapshotSync()
+  const target = snapshot.bots.find((b) => b.id === botId)
   if (target) {
     const nextSeen = Math.max(
       target.itemsSeenEventId || 0,
@@ -201,7 +191,7 @@ export function markBotActivitySeen(botId: string, seenEventId?: number) {
     )
     if (target.unseenItemActivity || nextSeen > (target.itemsSeenEventId || 0)) {
       setBotsSnapshotLocal({
-        bots: currentSnapshot.bots.map((b) =>
+        bots: snapshot.bots.map((b) =>
           b.id === botId
             ? { ...b, unseenItemActivity: false, itemsSeenEventId: nextSeen }
             : b,
@@ -216,113 +206,27 @@ export function markBotActivitySeen(botId: string, seenEventId?: number) {
   })
 }
 
-export async function refreshBotsSnapshot(): Promise<BotsSnapshot> {
-  if (!isTauriRuntime() || typeof api.botsGetSnapshot !== 'function') {
-    return currentSnapshot
-  }
-  if (loadingPromise) {
-    refreshQueued = true
-    return loadingPromise
-  }
-  const view = environmentView()
-  const runFetch = (): Promise<BotsSnapshot> => {
-    refreshQueued = false
-    const startEpoch = snapshotEpoch
-    const req = Promise.resolve(api.botsGetSnapshot())
-      .then((snapshot) => {
-        if (snapshot && Array.isArray(snapshot.bots) && snapshotEpoch === startEpoch) {
-          setBotsSnapshotLocal(snapshot)
-        }
-        return currentSnapshot
-      })
-      .finally(() => {
-        if (view !== environmentView()) return
-        if (refreshQueued) {
-          loadingPromise = runFetch()
-          // The original callers only await the first read. This follow-up
-          // can be cancelled independently when the user switches hosts.
-          void loadingPromise.catch(() => {})
-        } else {
-          loadingPromise = null
-        }
-      })
-    return req
-  }
-  loadingPromise = runFetch()
-  return loadingPromise
-}
-
-function ensureInitialized() {
-  if (!isTauriRuntime()) return
-  if (currentSnapshot === pendingSnapshot) {
-    const view = environmentView()
-    void refreshBotsSnapshot()
-      .catch((err) => {
-        if (view !== environmentView()) return
-        // 首次加载失败不能静默：否则侧栏会错误地渲染成「创建第一位数字员工」
-        notifyError(botErrorMessage(err))
-      })
-  }
-  if (initialized) return
-  initialized = true
-  if (typeof api.onBotsChanged === 'function') {
-    void Promise.resolve(
-      api.onBotsChanged((snapshot) => {
-        if (snapshot && Array.isArray(snapshot.bots)) {
-          setBotsSnapshotLocal(snapshot)
-        } else if (!snapshot && listeners.size) {
-          void refreshBotsSnapshot().catch(() => {})
-        }
-      }),
-    ).catch((err) => {
-      notifyError(botErrorMessage(err))
-    })
-  }
-}
-
 function subscribe(listener: () => void) {
-  ensureInitialized()
-  listeners.add(listener)
+  return subscribeBotsSnapshot(listener, handleSnapshotInitError)
+}
+
+function subscribePendingRuntime(listener: () => void) {
+  pendingRuntimeListeners.add(listener)
   return () => {
-    listeners.delete(listener)
+    pendingRuntimeListeners.delete(listener)
   }
 }
-
-function getSnapshot(): BotsSnapshot {
-  return currentSnapshot
-}
-
-const pendingRuntimeWrites = new Map<string, { runtime: BotRuntimeSelection; saved: Promise<void> }>()
-
-onRemoteBridgeTeardown(() => {
-  // The remote bridge clears its own listener table on stop/replacement; reset so
-  // `ensureInitialized()` re-subscribes `bots-changed` cleanly on the replacement bridge.
-  initialized = false
-  queueMicrotask(() => {
-    if (listeners.size > 0 && isTauriRuntime()) {
-      ensureInitialized()
-    }
-  })
-})
 
 subscribeEnvironmentView(() => {
-  pendingRuntimeWrites.clear()
-  loadingPromise = null
-  refreshQueued = false
-  snapshotEpoch += 1
-  const nextSession = environmentReadScope()
-  const remembered = nextSession > 0 ? sessionBotsSnapshots.get(nextSession) : undefined
-  currentSnapshot = remembered ?? pendingSnapshot
-  emit()
-  if (listeners.size > 0) {
-    ensureInitialized()
-    void refreshBotsSnapshot().catch(() => {})
+  if (pendingRuntimeWrites.size > 0) {
+    pendingRuntimeWrites.clear()
+    emitPendingRuntime()
   }
 })
 
 export function usePendingBotRuntime(botId: string): BotRuntimeSelection | undefined {
   const read = () => pendingRuntimeWrites.get(botId)?.runtime
-  return useSyncExternalStore(subscribe, read, read)
+  return useSyncExternalStore(subscribePendingRuntime, read, read)
 }
 
 export async function saveBotRuntime(botId: string, runtime: BotRuntimeSelection) {
@@ -332,32 +236,25 @@ export async function saveBotRuntime(botId: string, runtime: BotRuntimeSelection
     requireCurrentView(view)
     const updated = await api.botsUpdate(botId, { runtime })
     requireCurrentView(view)
+    const snapshot = getBotsSnapshotSync()
     setBotsSnapshotLocal({
-      bots: currentSnapshot.bots.map(bot => bot.id === botId ? { ...bot, runtime: updated.runtime } : bot),
+      bots: snapshot.bots.map(bot => bot.id === botId ? { ...bot, runtime: updated.runtime } : bot),
     })
   })
   pendingRuntimeWrites.set(botId, { runtime, saved })
-  emit()
+  emitPendingRuntime()
   try {
     await saved
   } finally {
     if (pendingRuntimeWrites.get(botId)?.saved === saved) {
       pendingRuntimeWrites.delete(botId)
-      emit()
+      emitPendingRuntime()
     }
   }
 }
 
-export function getBotsSnapshotSync(): BotsSnapshot {
-  return currentSnapshot
-}
-
-export function isPendingBotsSnapshot(snapshot: BotsSnapshot): boolean {
-  return snapshot === pendingSnapshot
-}
-
 export function useBotsSnapshot(): BotsSnapshot {
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  return useSyncExternalStore(subscribe, getBotsSnapshotSync, getBotsSnapshotSync)
 }
 
 export async function confirmAndDeleteBot(

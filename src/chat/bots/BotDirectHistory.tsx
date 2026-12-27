@@ -11,8 +11,10 @@ import type {
 import { Button, IconButton } from '../../components/Button'
 import { useLang } from '../../components/i18n'
 import { Select } from '../../settings/public/controls'
+import { ChatMarkdown } from '../ChatMarkdown'
 import { draftKey, updateComposerDraft } from '../composerDraft'
 import { displayConversationTitle } from '../conversationTitle'
+import { MarkdownStreamingContext } from '../markdown/markdownStreaming'
 import { BotAvatar } from './BotAvatar'
 import { BotDirectHistoryContext, type BotDirectHistoryTarget } from './botDirectHistoryContext'
 import { botErrorMessage, findBotById, resolveBotByRef } from './botsStore'
@@ -342,6 +344,16 @@ function BotDirectChat({ target, onClose }: { target: BotDirectHistoryTarget; on
   )
 }
 
+function mergeDirectMessages(
+  existing: readonly BotDirectMessage[],
+  incoming: readonly BotDirectMessage[],
+): BotDirectMessage[] {
+  const byId = new Map<string, BotDirectMessage>()
+  for (const row of existing) byId.set(row.messageId, row)
+  for (const row of incoming) byId.set(row.messageId, row)
+  return [...byId.values()].sort((a, b) => a.sequence - b.sequence)
+}
+
 function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
   target: BotDirectHistoryTarget
   owner?: BotSummary
@@ -354,39 +366,96 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
   const history = useContext(BotDirectHistoryContext)
   const { botId, peerBotId, messageId, seedMessages } = target
   const [messages, setMessages] = useState<BotDirectMessage[]>()
+  const [hasEarlier, setHasEarlier] = useState(false)
+  const [hasLater, setHasLater] = useState(false)
+  const [loadingEarlier, setLoadingEarlier] = useState(false)
+  const [loadingLater, setLoadingLater] = useState(false)
   const [error, setError] = useState('')
   const viewportRef = useRef<HTMLDivElement>(null)
   const articleRefs = useRef(new Map<string, HTMLElement>())
   const positioned = useRef(false)
+  const mountedRef = useRef(true)
   const request = useRef(0)
+  const pagingRequest = useRef(0)
+  const pagedManually = useRef(false)
+  const hasLaterRef = useRef(false)
+  hasLaterRef.current = hasLater
+  const messagesRef = useRef<BotDirectMessage[] | undefined>(messages)
+  messagesRef.current = messages
+  const pendingPrependScrollHeightRef = useRef<number | null>(null)
 
-  const load = useCallback(async () => {
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      request.current += 1
+      pagingRequest.current += 1
+    }
+  }, [])
+
+  const load = useCallback(async (changedMessageId?: string) => {
     const revision = ++request.current
     if (!isTauriRuntime() && seedMessages?.length) {
+      if (!mountedRef.current) return
       setMessages(seedMessages)
+      setHasEarlier(false)
+      setHasLater(false)
       setError('')
+      return
+    }
+    // When the user manually paginated an older/middle window (`hasLater === true`),
+    // live notifications must NEVER overwrite the older window with the latest 25 rows.
+    if (changedMessageId && pagedManually.current && hasLaterRef.current) {
+      const currentRows = messagesRef.current ?? []
+      if (!currentRows.some((row) => row.messageId === changedMessageId)) {
+        return
+      }
+      try {
+        const single = await api.botDirectPage({
+          botId,
+          peerBotId,
+          messageId: changedMessageId,
+          limit: 1,
+        })
+        if (!mountedRef.current || revision !== request.current) return
+        const updated = single.messages.find((row) => row.messageId === changedMessageId)
+        if (updated) {
+          setMessages((prev) => (prev ? mergeDirectMessages(prev, [updated]) : prev))
+        }
+      } catch {
+        // Keep current paginated window intact on transient refresh errors.
+      }
       return
     }
     const query = { botId, peerBotId, limit: HISTORY_LIMIT }
     try {
       let page = await api.botDirectPage(query)
-      if (revision !== request.current) return
+      if (!mountedRef.current || revision !== request.current) return
       // An older receipt should still open the message the user clicked.
-      if (messageId && !page.messages.some(row => row.messageId === messageId)) {
+      if (messageId && !pagedManually.current && !page.messages.some(row => row.messageId === messageId)) {
         page = await api.botDirectPage({ ...query, messageId })
       }
-      if (revision === request.current) {
+      if (mountedRef.current && revision === request.current) {
         if (page.messages.length === 0 && seedMessages?.length) {
           setMessages(seedMessages)
+          setHasEarlier(false)
+          setHasLater(false)
+        } else if (pagedManually.current && !hasLaterRef.current) {
+          setMessages(prev => (prev?.length ? mergeDirectMessages(prev, page.messages) : page.messages))
+          setHasLater(page.hasLater)
         } else {
           setMessages(page.messages)
+          setHasEarlier(page.hasEarlier)
+          setHasLater(page.hasLater)
         }
         setError('')
       }
     } catch (reason) {
-      if (revision === request.current) {
+      if (mountedRef.current && revision === request.current) {
         if (seedMessages?.length) {
           setMessages(seedMessages)
+          setHasEarlier(false)
+          setHasLater(false)
           setError('')
         } else {
           setError(botErrorMessage(reason))
@@ -395,10 +464,67 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
     }
   }, [botId, peerBotId, messageId, seedMessages])
 
+  const loadEarlier = useCallback(async () => {
+    if (loadingEarlier || !hasEarlier || !messages?.length) return
+    const earliestSeq = messages[0].sequence
+    const opSeq = ++pagingRequest.current
+    setLoadingEarlier(true)
+    try {
+      const page = await api.botDirectPage({
+        botId,
+        peerBotId,
+        before: earliestSeq,
+        limit: HISTORY_LIMIT,
+      })
+      if (!mountedRef.current || opSeq !== pagingRequest.current) return
+      pagedManually.current = true
+      pendingPrependScrollHeightRef.current = viewportRef.current?.scrollHeight ?? null
+      setHasEarlier(page.hasEarlier)
+      setMessages(prev => mergeDirectMessages(page.messages, prev ?? []))
+    } catch (reason) {
+      if (mountedRef.current && opSeq === pagingRequest.current) {
+        setError(botErrorMessage(reason))
+      }
+    } finally {
+      if (mountedRef.current && opSeq === pagingRequest.current) {
+        setLoadingEarlier(false)
+      }
+    }
+  }, [botId, hasEarlier, loadingEarlier, messages, peerBotId])
+
+  const loadLater = useCallback(async () => {
+    if (loadingLater || !hasLater || !messages?.length) return
+    const latestSeq = messages[messages.length - 1].sequence
+    const opSeq = ++pagingRequest.current
+    setLoadingLater(true)
+    try {
+      const page = await api.botDirectPage({
+        botId,
+        peerBotId,
+        after: latestSeq,
+        limit: HISTORY_LIMIT,
+      })
+      if (!mountedRef.current || opSeq !== pagingRequest.current) return
+      pagedManually.current = true
+      setHasLater(page.hasLater)
+      setMessages(prev => mergeDirectMessages(prev ?? [], page.messages))
+    } catch (reason) {
+      if (mountedRef.current && opSeq === pagingRequest.current) {
+        setError(botErrorMessage(reason))
+      }
+    } finally {
+      if (mountedRef.current && opSeq === pagingRequest.current) {
+        setLoadingLater(false)
+      }
+    }
+  }, [botId, hasLater, loadingLater, messages, peerBotId])
+
   useEffect(() => {
     let disposed = false
     const pendingRequest = request
-    const subscription = api.onBotDirectMessageChanged(() => { if (!disposed) void load() })
+    const subscription = api.onBotDirectMessageChanged((changedId) => {
+      if (!disposed) void load(changedId)
+    })
     void subscription.catch(() => {}).then(() => { if (!disposed) void load() })
     return () => {
       disposed = true
@@ -409,7 +535,14 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
 
   useLayoutEffect(() => {
     const scroll = viewportRef.current
-    if (!scroll || !messages?.length || positioned.current) return
+    if (!scroll || !messages?.length) return
+    if (pendingPrependScrollHeightRef.current !== null) {
+      const prevHeight = pendingPrependScrollHeightRef.current
+      pendingPrependScrollHeightRef.current = null
+      scroll.scrollTop += scroll.scrollHeight - prevHeight
+      return
+    }
+    if (positioned.current) return
     positioned.current = true
     const row = messageId && articleRefs.current.get(messageId)
     scroll.scrollTop = row
@@ -421,6 +554,19 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
     month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
   }), [zh])
 
+  const quoteMessageToComposer = useCallback((message: BotDirectMessage, sender: string) => {
+    if (!history?.conversationId) return
+    const snippet = message.body.replace(/\s+/g, ' ').trim().slice(0, 36)
+    const label = message.subject
+      ? `${peerName} · ${message.subject}`
+      : (snippet ? `${sender} · ${snippet}` : sender)
+    updateComposerDraft(draftKey(history.conversationId), draft => ({
+      ...draft,
+      botDirectReply: { messageId: message.messageId, label },
+    }))
+    history.close()
+  }, [history, peerName])
+
   return <div ref={viewportRef} tabIndex={-1} className="kv-bot-direct-transcript custom-scrollbar" aria-busy={!messages && !error}>
     {!messages && !error && <p className="kv-bot-direct-empty" role="status">{zh ? '正在读取私聊…' : 'Loading private messages…'}</p>}
     {error && <div className="kv-bot-direct-empty" role="alert">
@@ -429,6 +575,15 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
         <Button size="sm" variant="ghost" onClick={() => void load()}>{zh ? '重新读取' : 'Reload'}</Button>
       </div>
     </div>}
+    {hasEarlier && (
+      <div className="mb-3 flex justify-center">
+        <Button size="sm" variant="ghost" disabled={loadingEarlier} onClick={() => void loadEarlier()}>
+          {loadingEarlier
+            ? (zh ? '加载中…' : 'Loading…')
+            : (zh ? '加载更早消息' : 'Load earlier messages')}
+        </Button>
+      </div>
+    )}
     {messages?.length === 0 && <p className="kv-bot-direct-empty">
       {zh ? '暂无私聊消息。' : 'No private messages yet.'}
     </p>}
@@ -453,6 +608,7 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
         && (message.deliveryState === 'needs_topic' || message.deliveryState === 'failed' || Boolean(message.canRetry))
       const kindLabel = kindBadgeLabel(message.kind, zh)
       const showReplyTopic = Boolean(message.replyTo) && Boolean(message.subject)
+      const canQuoteMessage = Boolean(history?.conversationId && message.messageId)
       return <article
         key={message.messageId}
         ref={node => {
@@ -473,6 +629,16 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
             <span className="font-semibold text-[var(--text)] [overflow-wrap:anywhere]">{sender}</span>
             {kindLabel && <span className="kv-bot-direct-kind">{kindLabel}</span>}
             <time dateTime={date.toISOString()}>{formatter.format(date)}</time>
+            {canQuoteMessage && (
+              <IconButton
+                size="xs"
+                variant="ghost"
+                label={zh ? '引用并回复这条消息' : 'Quote and reply to this message'}
+                onClick={() => quoteMessageToComposer(message, sender)}
+              >
+                <TextQuote size={12.5} aria-hidden="true" />
+              </IconButton>
+            )}
           </div>
           <div className="kv-bot-direct-bubble">
             {message.subject && !message.replyTo && <h3 className="kv-bot-direct-subject">{message.subject}</h3>}
@@ -481,7 +647,14 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
                 {zh ? `回复 · ${message.subject}` : `Re · ${message.subject}`}
               </p>
             )}
-            <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{message.body}</p>
+            <div className="min-w-0 [overflow-wrap:anywhere]">
+              <MarkdownStreamingContext.Provider value={false}>
+                <ChatMarkdown
+                  content={message.body}
+                  conversationId={history?.conversationId ?? message.targetConversationId}
+                />
+              </MarkdownStreamingContext.Provider>
+            </div>
             {(sent || message.deliveryState === 'silent') && <p className={failed ? 'mt-2 [overflow-wrap:anywhere] text-xs text-[var(--danger)]' : 'mt-2 text-xs text-[var(--text-muted)]'}>
               {deliveryLabel(message, recipient, zh)}{failed && message.error && ` · ${message.error}`}
             </p>}
@@ -517,6 +690,15 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
         </div>
       </article>
     })}
+    {hasLater && (
+      <div className="mt-3 flex justify-center">
+        <Button size="sm" variant="ghost" disabled={loadingLater} onClick={() => void loadLater()}>
+          {loadingLater
+            ? (zh ? '加载中…' : 'Loading…')
+            : (zh ? '加载更新消息' : 'Load newer messages')}
+        </Button>
+      </div>
+    )}
   </div>
 }
 

@@ -32,7 +32,7 @@ export function buildCitationMap(toolCalls: ToolCallRecord[]): Map<CitationKey, 
   for (const toolCall of toolCalls) {
     for (const hit of knowledgeSearchHits(toolCall) ?? []) {
       if (hit.citation) knowledgeHits.set(hit.citation, hit)
-      else map.set(hit.n, hit)
+      else if (hit.n > 0) map.set(hit.n, hit)
     }
   }
   for (const toolCall of toolCalls) {

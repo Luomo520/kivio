@@ -1,7 +1,13 @@
-import { useEffect, useReducer, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useReducer, useState, useSyncExternalStore } from 'react'
+import {
+  getBotsSnapshotSync,
+  isBotsSnapshotLoading,
+  refreshBotsSnapshot,
+  subscribeBotsSnapshot,
+} from '../../api/botsSnapshotCache'
 import { api, isTauriRuntime } from '../../api/tauri'
 import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
-import type { BotSummary } from '../../api/botContracts'
+import { onRemoteBridgeTeardown } from '../../api/remoteBridge'
 import type { ImChannelStatus, ImChannelSummary, ImPairingRequest, ImSnapshot } from '../../api/imContracts'
 
 export function statusBadgeInfo(status: ImChannelStatus, zh: boolean): {
@@ -53,9 +59,16 @@ const EMPTY_SNAPSHOT: ImSnapshot = { channels: [], pairings: [] }
 
 let currentSnapshot: ImSnapshot = EMPTY_SNAPSHOT
 let loadedOnce = false
+let loadFailed = false
 let inFlight: Promise<ImSnapshot> | null = null
 let subscribed = false
+let subscriptionGeneration = 0
+let unlistenImChanged: (() => void) | null = null
 const listeners = new Set<() => void>()
+
+function emitImSnapshot() {
+  for (const fn of listeners) fn()
+}
 
 function normalizeImSnapshot(next: ImSnapshot | null | undefined): ImSnapshot {
   if (!next || typeof next !== 'object') return EMPTY_SNAPSHOT
@@ -68,22 +81,59 @@ function normalizeImSnapshot(next: ImSnapshot | null | undefined): ImSnapshot {
 export function publishImSnapshot(next: ImSnapshot | null | undefined) {
   currentSnapshot = normalizeImSnapshot(next)
   loadedOnce = true
-  for (const fn of listeners) fn()
+  loadFailed = false
+  emitImSnapshot()
+}
+
+function releaseEventSubscription() {
+  subscriptionGeneration += 1
+  subscribed = false
+  const unlisten = unlistenImChanged
+  unlistenImChanged = null
+  if (unlisten) {
+    try {
+      unlisten()
+    } catch {
+      // Bridge may already be closed.
+    }
+  }
 }
 
 function ensureEventSubscription() {
   if (subscribed || !isTauriRuntime()) return
   subscribed = true
-  void api
-    .onImChanged(publishImSnapshot)
+  const gen = subscriptionGeneration
+  void Promise.resolve(
+    api.onImChanged((snapshot) => {
+      if (gen !== subscriptionGeneration) return
+      publishImSnapshot(snapshot)
+    }),
+  )
+    .then((unlisten) => {
+      if (gen !== subscriptionGeneration) {
+        if (typeof unlisten === 'function') {
+          try {
+            unlisten()
+          } catch {
+            // Ignore cleanup error for retired subscription.
+          }
+        }
+        return
+      }
+      unlistenImChanged = typeof unlisten === 'function' ? unlisten : null
+    })
     .catch(() => {
-      subscribed = false
+      if (gen === subscriptionGeneration) {
+        subscribed = false
+      }
     })
 }
 
 export async function refreshImSnapshot(): Promise<ImSnapshot> {
   if (!isTauriRuntime()) {
     loadedOnce = true
+    loadFailed = false
+    emitImSnapshot()
     return currentSnapshot
   }
   ensureEventSubscription()
@@ -96,119 +146,84 @@ export async function refreshImSnapshot(): Promise<ImSnapshot> {
       if (environmentView() === view && currentSnapshot === beforeRefresh) publishImSnapshot(snap)
       return currentSnapshot
     })
+    .catch((err) => {
+      if (environmentView() === view && currentSnapshot === beforeRefresh) {
+        loadFailed = true
+        emitImSnapshot()
+      }
+      throw err
+    })
     .finally(() => {
       if (environmentView() === view) inFlight = null
     })
   return inFlight
 }
 
+onRemoteBridgeTeardown(() => {
+  releaseEventSubscription()
+  queueMicrotask(() => {
+    if (listeners.size > 0 && isTauriRuntime()) {
+      ensureEventSubscription()
+    }
+  })
+})
+
+subscribeEnvironmentView(() => {
+  inFlight = null
+  loadedOnce = false
+  loadFailed = false
+  currentSnapshot = EMPTY_SNAPSHOT
+  emitImSnapshot()
+  if (listeners.size > 0) {
+    ensureEventSubscription()
+    void refreshImSnapshot().catch(() => {})
+  }
+})
+
 export function useImSnapshot(): { snapshot: ImSnapshot; loading: boolean } {
-  const [snap, setSnap] = useState<ImSnapshot>(currentSnapshot)
-  const [loading, setLoading] = useState(!loadedOnce)
+  const [state, setState] = useState<{ snapshot: ImSnapshot; loading: boolean }>(() => ({
+    snapshot: currentSnapshot,
+    loading: !loadedOnce && !loadFailed,
+  }))
 
   useEffect(() => {
     const onUpdate = () => {
-      setSnap(currentSnapshot)
-      setLoading(false)
+      setState({
+        snapshot: currentSnapshot,
+        loading: !loadedOnce && !loadFailed,
+      })
     }
     listeners.add(onUpdate)
     ensureEventSubscription()
     if (!loadedOnce) {
       void refreshImSnapshot().catch(() => {
-        if (listeners.has(onUpdate)) setLoading(false)
+        if (listeners.has(onUpdate)) {
+          setState({ snapshot: currentSnapshot, loading: false })
+        }
       })
     } else {
-      setSnap(currentSnapshot)
-      setLoading(false)
+      onUpdate()
     }
     return () => {
       listeners.delete(onUpdate)
     }
   }, [])
 
-  return { snapshot: snap, loading }
+  return state
 }
 
-const botListeners = new Set<() => void>()
-let botList: { bots: BotSummary[]; loading: boolean } = { bots: [], loading: isTauriRuntime() }
-let botsInFlight: Promise<void> | null = null
-let botsSubscribed = false
-let botsLoadedOnce = false
-let invalidated = false
-
-subscribeEnvironmentView(() => {
-  inFlight = null
-  loadedOnce = false
-  currentSnapshot = EMPTY_SNAPSHOT
-  botsInFlight = null
-  botsLoadedOnce = false
-  invalidated = false
-  botList = { bots: [], loading: isTauriRuntime() }
-  for (const fn of listeners) fn()
-  for (const fn of botListeners) fn()
-})
-
-function publishBots(bots: BotSummary[]) {
-  botsLoadedOnce = true
-  botList = { bots, loading: false }
-  for (const listener of botListeners) listener()
-}
-
-function refreshBots(): Promise<void> {
-  if (!isTauriRuntime()) return Promise.resolve()
-  if (!botsSubscribed) {
-    botsSubscribed = true
-    void api.onBotsChanged((snapshot) => {
-      if (snapshot) return publishBots(snapshot.bots)
-      // Shell deltas carry an invalidation, not the full IM configuration.
-      botsLoadedOnce = false
-      if (!botListeners.size) return
-      if (botsInFlight) invalidated = true
-      else void refreshBots().catch(() => {})
-    }).catch(() => {
-      botsSubscribed = false
-    })
-  }
-  if (botsInFlight) return botsInFlight
-  const view = environmentView()
-  const beforeRefresh = botList
-  botsInFlight = api.botsGetSnapshot().then(
-    (snapshot) => {
-      if (botList === beforeRefresh) publishBots(snapshot.bots)
-    },
-    (err: unknown) => {
-      if (botList === beforeRefresh && botList.loading) {
-        botList = { ...botList, loading: false }
-        for (const listener of botListeners) listener()
-      }
-      throw err
-    },
-  ).finally(() => {
-    if (environmentView() !== view) return
-    botsInFlight = null
-    if (invalidated) {
-      invalidated = false
-      void refreshBots().catch(() => {})
-    }
-  })
-  return botsInFlight
-}
-
-function subscribeBots(listener: () => void) {
-  botListeners.add(listener)
-  return () => { botListeners.delete(listener) }
-}
-
-function getBotList() {
-  return botList
-}
+const subscribeImBots = (listener: () => void) => subscribeBotsSnapshot(listener)
 
 export function useImBotsList() {
-  const list = useSyncExternalStore(subscribeBots, getBotList, getBotList)
-  useEffect(() => {
-    if (!botsLoadedOnce) void refreshBots().catch(() => {})
+  const snapshot = useSyncExternalStore(subscribeImBots, getBotsSnapshotSync, getBotsSnapshotSync)
+  const refreshBots = useCallback(async () => {
+    await refreshBotsSnapshot()
   }, [])
-  return { ...list, refreshBots }
+  return {
+    bots: snapshot.bots,
+    loading: isBotsSnapshotLoading(snapshot),
+    refreshBots,
+  }
 }
 
 export function usePendingImPairings(pairings: ImPairingRequest[]) {

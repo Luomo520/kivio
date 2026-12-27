@@ -21,13 +21,17 @@ function asNumber(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
 }
 
-/** Parse `knowledge_search` structured hits into source-card view models. */
+/** Parse `knowledge_search` (or hoisted `code_exec`) structured hits into source-card view models. */
 export function knowledgeSearchHits(toolCall: ToolCallRecord): KbHitView[] | null {
-  if (canonicalToolName(toolCall) !== 'knowledge_search') return null
+  const canonical = canonicalToolName(toolCall)
   const structured = kivioMcpInvocation(toolCall)?.name === 'kivio_knowledge_search'
     ? kivioMcpResult(toolCall)
     : asObject(toolCall.structured_content ?? toolCall.structuredContent)
-  const hits = structured?.hits
+  const hits = canonical === 'knowledge_search'
+    ? structured?.hits
+    : canonical === 'code_exec'
+      ? (structured?.knowledgeHits ?? structured?.knowledge_hits)
+      : undefined
   if (!Array.isArray(hits) || hits.length === 0) return null
   const views = hits
     .map((raw): KbHitView | null => {
@@ -39,8 +43,8 @@ export function knowledgeSearchHits(toolCall: ToolCallRecord): KbHitView[] | nul
         n: asNumber(o.n),
         citation: typeof o.citation === 'string' && /^kb:[a-f0-9]{32}-[1-9]\d?$/.test(o.citation)
           ? o.citation : undefined,
-        kbId: asString(o.kbId) || undefined,
-        docId: asString(o.docId) || undefined,
+        kbId: asString(o.kbId) || asString(o.kb_id) || undefined,
+        docId: asString(o.docId) || asString(o.doc_id) || undefined,
         page: asNumber(o.page) || undefined,
         docName: asString(o.docName) || asString(o.doc_name) || '',
         headingPath: asString(o.headingPath) || asString(o.heading_path) || undefined,

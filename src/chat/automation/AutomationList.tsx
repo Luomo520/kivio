@@ -1,13 +1,17 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { ArrowUpRight, Bot, Clock, Keyboard, MessageSquarePlus, Play, Plus, Trash2, Workflow } from 'lucide-react'
 import { ErrorNotice } from '../../components/AppNotice'
 import { Button, IconButton } from '../../components/Button'
 import { SearchInput, Toggle } from '../../settings/public/controls'
 import { formatHotkey, getPlatform } from '../../settings/public/hotkeys'
 import { useLang, useT } from '../../components/i18n'
-import type { BotSummary } from '../../api/botContracts'
-import { BotAvatar, resolveBotByRef, useBotsSnapshot } from '../public/bots'
+import { portableBotAvatar } from '../../api/botContracts'
+import { BotAvatar } from '../public/bots'
 import { catalogEntry } from './nodeCatalog'
+import {
+  useAutomationBotDirectory,
+  type ResolvedAutomationBot,
+} from './useAutomationBotDirectory'
 import { FLOW_NODE_GAP_X, FLOW_NODE_WIDTH, FLOW_ORIGIN, connectNodes, createBlankAutomation, createFlowNode } from './graph'
 import { connectSlotEdge, slotAttachPosition } from './agentModel'
 import type { Automation, AutomationMeta } from '../../api/automationContracts'
@@ -71,11 +75,14 @@ function lastRunBadge(
 function buildStarterTemplates(
   t: ReturnType<typeof useT>,
   english: boolean,
-  bots: readonly BotSummary[],
+  bots: readonly ResolvedAutomationBot[],
 ) {
   const stepX = (col: number) => FLOW_ORIGIN.x + col * (FLOW_NODE_WIDTH + FLOW_NODE_GAP_X + 24)
   const firstBot = bots[0] ?? null
-  const secondBot = bots[1] ?? bots[0] ?? null
+  const secondBot = bots.find((b) => b.id !== firstBot?.id || b.environmentId !== firstBot?.environmentId) ?? firstBot
+  const hasDifferentSecond = Boolean(
+    secondBot && (secondBot.id !== firstBot?.id || secondBot.environmentId !== firstBot?.environmentId),
+  )
   return [
     {
       id: 'bot-relay',
@@ -83,8 +90,8 @@ function buildStarterTemplates(
       Icon: Bot,
       title: english ? 'Multi-Bot relay pipeline' : '多数字员工接力流水线',
       desc: english
-        ? 'Bot 1 analyzes the task inline, then hands its conclusion over to Bot 2 for follow-up.'
-        : '第一位数字员工在流程内分析整理，完成后自动把结论交接给第二位数字员工继续跟进。',
+        ? 'Bot 1 analyzes the task inline (across local or linked devices), then hands its structured conclusion over to Bot 2.'
+        : '第一位数字员工在流程内分析整理（支持跨设备协同），完成后自动把结构化结论交接给第二位数字员工跟进。',
       build: (): Automation => {
         const auto = createBlankAutomation()
         auto.name = english ? 'Multi-Bot relay' : '多数字员工接力流程'
@@ -95,6 +102,15 @@ function buildStarterTemplates(
           label: firstBot?.name ?? (english ? 'Bot 1 (Analyze)' : '第一位数字员工'),
           bot: {
             botId: firstBot?.id ?? '',
+            ...(firstBot?.isRemote
+              ? {
+                  environmentId: firstBot.environmentId,
+                  environmentLabel: firstBot.environmentLabel,
+                  botName: firstBot.name,
+                  botAvatar: portableBotAvatar(firstBot.avatar),
+                  botColor: firstBot.color,
+                }
+              : {}),
             mode: 'inline',
             prompt: english
               ? 'Analyze the current situation, collect key facts, and output a structured handoff summary.'
@@ -104,11 +120,20 @@ function buildStarterTemplates(
           },
         }, { x: stepX(1), y: FLOW_ORIGIN.y })
         const bot2 = createFlowNode('action.bot', {
-          label: secondBot && secondBot.id !== firstBot?.id
+          label: hasDifferentSecond && secondBot
             ? secondBot.name
             : (english ? 'Bot 2 (Follow-up)' : '第二位数字员工'),
           bot: {
-            botId: secondBot && secondBot.id !== firstBot?.id ? secondBot.id : '',
+            botId: hasDifferentSecond && secondBot ? secondBot.id : '',
+            ...(hasDifferentSecond && secondBot?.isRemote
+              ? {
+                  environmentId: secondBot.environmentId,
+                  environmentLabel: secondBot.environmentLabel,
+                  botName: secondBot.name,
+                  botAvatar: portableBotAvatar(secondBot.avatar),
+                  botColor: secondBot.color,
+                }
+              : {}),
             mode: 'handoff',
             prompt: english
               ? 'Take over based on the upstream Bot summary and track next actions:\n\n{{output}}'
@@ -234,10 +259,31 @@ export function AutomationList({
 }) {
   const t = useT()
   const english = useLang() === 'en'
-  const { bots } = useBotsSnapshot()
-  const templates = buildStarterTemplates(t, english, bots)
+  const { localBots, remoteGroups, resolveMetaRef } = useAutomationBotDirectory({ active: true })
+  const allCandidateBots = useMemo(
+    () => [
+      ...localBots,
+      ...remoteGroups.filter((g) => g.reachable).flatMap((g) => g.bots),
+    ],
+    [localBots, remoteGroups],
+  )
+  const templates = buildStarterTemplates(t, english, allCandidateBots)
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'paused'>('all')
+
+  const resolveItemBots = useCallback(
+    (item: AutomationMeta): ResolvedAutomationBot[] => {
+      if (item.botRefs && item.botRefs.length > 0) {
+        return item.botRefs
+          .map((ref) => resolveMetaRef(ref))
+          .filter((b): b is ResolvedAutomationBot => Boolean(b))
+      }
+      return (item.botIds ?? [])
+        .map((botId) => resolveMetaRef({ botId }))
+        .filter((b): b is ResolvedAutomationBot => Boolean(b))
+    },
+    [resolveMetaRef],
+  )
 
   const visibleItems = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -247,13 +293,13 @@ export function AutomationList({
       if (!q) return true
       const name = (item.name.trim() || t.chatAutomationUntitled).toLowerCase()
       const trigger = triggerLabel(item, t).toLowerCase()
-      const botNames = (item.botIds ?? [])
-        .map((id) => resolveBotByRef(bots, { id, name: id })?.name ?? '')
+      const botNames = resolveItemBots(item)
+        .map((b) => (b.isRemote && b.environmentLabel ? `${b.environmentLabel} ${b.name}` : b.name))
         .join(' ')
         .toLowerCase()
       return name.includes(q) || trigger.includes(q) || botNames.includes(q)
     })
-  }, [bots, items, search, statusFilter, t])
+  }, [items, resolveItemBots, search, statusFilter, t])
 
   return (
     <div className="kv-tasks-scroll custom-scrollbar">
@@ -395,25 +441,33 @@ export function AutomationList({
                           </span>
                           <span className="kv-task-card-meta">
                             <span>{triggerLabel(item, t)}</span>
-                            {(item.botIds?.length ?? 0) > 0 && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span className="inline-flex items-center gap-1.5">
-                                  {(item.botIds ?? []).slice(0, 3).map((botId) => {
-                                    const bot = resolveBotByRef(bots, { id: botId, name: botId })
-                                    return bot ? (
-                                      <span key={bot.id} className="inline-flex items-center gap-1 text-[var(--text)]">
+                            {(() => {
+                              const resolvedBots = resolveItemBots(item)
+                              if (resolvedBots.length === 0) return null
+                              return (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="inline-flex items-center gap-1.5">
+                                    {resolvedBots.slice(0, 3).map((bot) => (
+                                      <span
+                                        key={`${bot.environmentId ?? 'local'}:${bot.id}`}
+                                        className="inline-flex items-center gap-1 text-[var(--text)]"
+                                      >
                                         <BotAvatar avatar={bot.avatar} color={bot.color} size={14} paused={bot.paused} />
-                                        <span>{bot.name}</span>
+                                        <span>
+                                          {bot.isRemote && bot.environmentLabel
+                                            ? `${bot.environmentLabel} · ${bot.name}`
+                                            : bot.name}
+                                        </span>
                                       </span>
-                                    ) : null
-                                  })}
-                                  {(item.botIds?.length ?? 0) > 3 ? (
-                                    <span>+{(item.botIds?.length ?? 0) - 3}</span>
-                                  ) : null}
-                                </span>
-                              </>
-                            )}
+                                    ))}
+                                    {resolvedBots.length > 3 ? (
+                                      <span>+{resolvedBots.length - 3}</span>
+                                    ) : null}
+                                  </span>
+                                </>
+                              )
+                            })()}
                             {lastRunTime ? (
                               <>
                                 <span aria-hidden="true">·</span>

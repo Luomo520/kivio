@@ -2795,4 +2795,259 @@ describe('ToolCallBlock', () => {
       githubView.unmount()
     })
   })
+
+  describe('code_exec tool card', () => {
+    it('shows streaming description while draft arguments arrive and inside ToolCallCluster', () => {
+      const streamingDraft = buildToolCall({
+        id: 'ce-draft',
+        name: 'code_exec',
+        toolName: 'code_exec',
+        source: 'native',
+        status: 'running',
+        arguments: '{"_kivioToolDraft":true,"tool":"code_exec","phase":"generating_arguments","argumentChars":96}',
+        result_preview: undefined,
+        structured_content: {
+          type: 'code_exec',
+          description: 'Audit TypeScript imports',
+          toolDraft: {
+            toolName: 'code_exec',
+            phase: 'generating_arguments',
+            argumentChars: 96,
+            description: 'Audit TypeScript imports',
+          },
+        },
+      })
+      const { container, unmount } = render(<ToolCallBlock toolCall={streamingDraft} />)
+      expect(screen.getByText('Run code')).toBeVisible()
+      expect(screen.getByText('Audit TypeScript imports')).toBeVisible()
+      expect(container.querySelector('svg[data-tool-icon="eval"]')).toBeVisible()
+      unmount()
+
+      const cluster = render(
+        <ToolCallCluster
+          segments={toolSegments(streamingDraft.id)}
+          toolCalls={[streamingDraft]}
+          toolCallById={toolIndex(streamingDraft)}
+          messageStreaming
+        >
+          {() => null}
+        </ToolCallCluster>,
+      )
+      expect(cluster.getByText('Run code')).toBeVisible()
+      expect(cluster.getByText('Audit TypeScript imports')).toBeVisible()
+      cluster.unmount()
+    })
+
+    it('renders live stats, expandable sub-call timeline, and collapsible code/output viewer', () => {
+      const call = buildToolCall({
+        id: 'ce-live',
+        name: 'code_exec',
+        toolName: 'code_exec',
+        source: 'native',
+        status: 'running',
+        arguments: JSON.stringify({
+          description: 'Scan configs and run checks',
+          code: 'const files = await tools.glob({ pattern: "*.json" });\nreturn files.length;',
+        }),
+        result_preview: 'Found 6 files\n\n<sub_calls_ledger count="6" failed="0" elapsed_ms="320">\n#1 glob success 25ms\n</sub_calls_ledger>',
+        structured_content: {
+          type: 'code_exec',
+          description: 'Scan configs and run checks',
+          stats: {
+            totalCalls: 6,
+            completedCalls: 4,
+            runningCalls: 2,
+            failedCalls: 0,
+            skippedCalls: 0,
+            maxCalls: 64,
+            elapsedMs: 320,
+            cpuMs: 14,
+          },
+          subCalls: [
+            { seq: 1, tool: 'glob', source: 'native', status: 'completed', durationMs: 25, summary: '6 files' },
+            { seq: 2, tool: 'read', source: 'native', status: 'running', durationMs: 12, summary: 'package.json' },
+          ],
+          touchedFiles: { read: ['package.json'], modified: ['tsconfig.json'], unbounded: false },
+        },
+      })
+
+      render(<ToolCallBlock toolCall={call} />)
+      const header = screen.getByRole('button', { name: /Scan configs and run checks/ })
+      expect(header).toHaveTextContent('4/6 calls · 320ms')
+
+      fireEvent.click(header)
+      expect(screen.getByText('#1')).toBeVisible()
+      expect(screen.getByText('glob')).toBeVisible()
+      expect(screen.getByText('25ms')).toBeVisible()
+      expect(screen.getByText('6 files')).toBeVisible()
+      expect(screen.getByText('tsconfig.json')).toBeVisible()
+
+      // Code and Output viewers stay collapsed until toggled when sub-calls are shown
+      expect(screen.queryByText(/await tools\.glob/)).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: new RegExp(i18n.zh.toolCardCodeExecScript) }))
+      expect(screen.getByText(/await tools\.glob/)).toBeVisible()
+
+      expect(screen.queryByText('Found 6 files')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: new RegExp(i18n.zh.toolCardCodeExecOutput) }))
+      expect(screen.getByText('Found 6 files')).toBeVisible()
+      expect(screen.queryByText(/<sub_calls_ledger>/)).toBeNull()
+    })
+
+    it('renders Cancelled cleanly in neutral style (not danger red) and shows Steer interruption badge', () => {
+      const cancelledCall = buildToolCall({
+        id: 'ce-cancel',
+        name: 'code_exec',
+        toolName: 'code_exec',
+        source: 'native',
+        status: 'cancelled',
+        error: 'Cancelled by user',
+        result_preview: undefined,
+        structured_content: {
+          type: 'code_exec',
+          description: 'Long batch refactor',
+          cancelled: true,
+          abortReason: 'Cancelled by user during sub-call #3',
+          stats: { totalCalls: 5, completedCalls: 2, runningCalls: 0, failedCalls: 0, skippedCalls: 3, elapsedMs: 650 },
+          subCalls: [
+            { seq: 1, tool: 'read', source: 'native', status: 'completed', durationMs: 12, summary: 'a.ts' },
+            { seq: 2, tool: 'edit', source: 'native', status: 'cancelled', durationMs: 0, summary: 'stopped' },
+          ],
+        },
+      })
+
+      const { container, unmount } = render(<ToolCallBlock toolCall={cancelledCall} defaultOpen />)
+      const cancelBadge = container.querySelector('[data-code-exec-badge="cancelled"]')
+      expect(cancelBadge).not.toBeNull()
+      expect(cancelBadge).toHaveTextContent('Cancelled')
+      expect(cancelBadge?.className).not.toContain('danger')
+      expect(container.querySelector('.lucide-circle-x')).not.toBeNull()
+      expect(container.querySelector('.lucide-circle-alert')).toBeNull()
+      expect(container.querySelector('.text-danger')).toBeNull()
+      expect(screen.getByText('Cancelled by user during sub-call #3')).toBeVisible()
+      unmount()
+
+      const steeredCall = buildToolCall({
+        id: 'ce-steer',
+        name: 'code_exec',
+        toolName: 'code_exec',
+        source: 'native',
+        status: 'completed',
+        structured_content: {
+          type: 'code_exec',
+          description: 'Run multi-step audit',
+          steerInterrupted: true,
+          abortReason: 'Stopped before call #4 for user steer',
+          stats: { totalCalls: 3, completedCalls: 3, runningCalls: 0, failedCalls: 0, skippedCalls: 0, elapsedMs: 190 },
+          subCalls: [
+            { seq: 1, tool: 'grep', source: 'native', status: 'completed', durationMs: 40, summary: '4 hits' },
+          ],
+        },
+      })
+      const steered = render(<ToolCallBlock toolCall={steeredCall} defaultOpen />)
+      const steerBadge = steered.container.querySelector('[data-code-exec-badge="steer"]')
+      expect(steerBadge).not.toBeNull()
+      expect(steerBadge).toHaveTextContent(i18n.zh.toolCardCodeExecSteered)
+      expect(screen.getByText('Stopped before call #4 for user steer')).toBeVisible()
+      steered.unmount()
+    })
+
+    it('renders hoisted web citations and knowledge hits inside the expanded code_exec card', () => {
+      const kbCite = 'kb:33333333333333333333333333333333-1'
+      const call = buildToolCall({
+        id: 'ce-sources',
+        name: 'code_exec',
+        toolName: 'code_exec',
+        source: 'native',
+        status: 'completed',
+        structured_content: {
+          type: 'code_exec',
+          description: 'Research docs and web',
+          stats: { totalCalls: 2, completedCalls: 2, runningCalls: 0, failedCalls: 0, skippedCalls: 0, elapsedMs: 180 },
+          subCalls: [
+            { seq: 1, tool: 'knowledge_search', source: 'native', status: 'completed', durationMs: 60, summary: '1 hit' },
+            { seq: 2, tool: 'web_search', source: 'native', status: 'completed', durationMs: 110, summary: '1 source' },
+          ],
+          knowledgeHits: [
+            { n: 1, citation: kbCite, docName: 'design.md', score: 0.91, text: 'Sandboxed JS execution.' },
+          ],
+          webCitations: [
+            { n: 1, title: 'QuickJS-NG Docs', url: 'https://quickjs-ng.github.io/quickjs/', snippet: 'ES2023 runtime' },
+          ],
+        },
+      })
+      render(<ToolCallBlock toolCall={call} defaultOpen />)
+      expect(screen.getByText('QuickJS-NG Docs')).toBeVisible()
+      expect(screen.getByText('design.md')).toBeVisible()
+      expect(screen.getByText('Sandboxed JS execution.')).toBeVisible()
+    })
+
+    it('strips attributed, self-closing, and truncated <sub_calls_ledger> XML from error and cancel notes', () => {
+      const failedWithSubCalls = buildToolCall({
+        id: 'ce-err-xml',
+        name: 'code_exec',
+        toolName: 'code_exec',
+        source: 'native',
+        status: 'error',
+        error: 'ReferenceError: missing is not defined\n\n<sub_calls_ledger count="2" failed="1" elapsed_ms="85">\n#1 read success 10ms\n#2 bash error 75ms\n</sub_calls_ledger>',
+        result_preview: undefined,
+        structured_content: {
+          type: 'code_exec',
+          description: 'Run failing script',
+          stats: { totalCalls: 2, completedCalls: 1, runningCalls: 0, failedCalls: 1, skippedCalls: 0, elapsedMs: 85 },
+          subCalls: [
+            { seq: 1, tool: 'read', source: 'native', status: 'success', durationMs: 10, summary: 'a.ts' },
+            { seq: 2, tool: 'bash', source: 'native', status: 'error', durationMs: 75, error: 'exit 1' },
+          ],
+        },
+      })
+      const errView = render(<ToolCallBlock toolCall={failedWithSubCalls} defaultOpen />)
+      expect(screen.getByText('ReferenceError: missing is not defined')).toBeVisible()
+      expect(errView.container).not.toHaveTextContent('<sub_calls_ledger')
+      errView.unmount()
+
+      const syntaxErr = buildToolCall({
+        id: 'ce-syntax-err',
+        name: 'code_exec',
+        toolName: 'code_exec',
+        source: 'native',
+        status: 'error',
+        error: 'SyntaxError: unexpected token\n\n<sub_calls_ledger count="0" failed="0" elapsed_ms="4" />',
+        result_preview: undefined,
+        structured_content: {
+          type: 'code_exec',
+          description: 'Parse broken JS',
+          stats: { totalCalls: 0, completedCalls: 0, runningCalls: 0, failedCalls: 0, skippedCalls: 0, elapsedMs: 4 },
+          subCalls: [],
+        },
+      })
+      const syntaxView = render(<ToolCallBlock toolCall={syntaxErr} defaultOpen />)
+      expect(screen.getByText('SyntaxError: unexpected token')).toBeVisible()
+      expect(syntaxView.container).not.toHaveTextContent('<sub_calls_ledger')
+      syntaxView.unmount()
+
+      const cancelledWithRawError = buildToolCall({
+        id: 'ce-cancel-xml',
+        name: 'code_exec',
+        toolName: 'code_exec',
+        source: 'native',
+        status: 'cancelled',
+        error: 'Script cancelled by user\n\n<sub_calls_ledger count="1" failed="0" elapsed_ms="50">\n#1 read success 12ms',
+        result_preview: undefined,
+        structured_content: {
+          type: 'code_exec',
+          description: 'Cancelled without abortReason',
+          cancelled: true,
+          stats: { totalCalls: 1, completedCalls: 1, runningCalls: 0, failedCalls: 0, skippedCalls: 0, elapsedMs: 50 },
+          subCalls: [
+            { seq: 1, tool: 'read', source: 'native', status: 'success', durationMs: 12, summary: 'a.ts' },
+          ],
+        },
+      })
+      const cancelView = render(<ToolCallBlock toolCall={cancelledWithRawError} defaultOpen />)
+      expect(screen.getByText('Script cancelled by user')).toBeVisible()
+      expect(cancelView.container).not.toHaveTextContent('<sub_calls_ledger')
+      expect(cancelView.container.querySelector('.text-danger')).toBeNull()
+      cancelView.unmount()
+    })
+  })
 })

@@ -917,18 +917,13 @@ pub(crate) async fn run_child_session(
 
     // Build runtime context: working directory + on-demand tool catalog + AGENTS.md rules.
     let mut runtime_ctx = format!("Working directory: {}", cwd.display());
-    let on_demand_catalog = crate::chat::tool_on_demand::catalog(&child_tools);
-    if !on_demand_catalog.trim().is_empty() {
-        runtime_ctx.push_str("\n\n");
-        runtime_ctx.push_str(&on_demand_catalog);
-    }
+    crate::chat::tool_on_demand::update_prompt(&mut runtime_ctx, &child_tools);
     let global_dir = app.path().app_data_dir().ok();
-    let exclude_dirs: Vec<PathBuf> = parent_conv
+    let bot_home = parent_conv
         .bot_id
         .as_deref()
-        .and_then(|bot_id| crate::bots::resolve_bot_home(app, bot_id).ok())
-        .into_iter()
-        .collect();
+        .and_then(|bot_id| crate::bots::resolve_bot_home(app, bot_id).ok());
+    let exclude_dirs: Vec<PathBuf> = bot_home.iter().cloned().collect();
     let discovered =
         discover_workspace_instructions(global_dir.as_deref(), Some(&cwd), &exclude_dirs);
     if let Some(block) = discovered.format_runtime_block() {
@@ -942,6 +937,10 @@ pub(crate) async fn run_child_session(
         runtime_ctx.push_str("\n\n");
         runtime_ctx.push_str(&block);
     }
+    if let Some(bot_subagent_ctx) = build_bot_subagent_context(app, &parent_conv) {
+        runtime_ctx.push_str("\n\n");
+        runtime_ctx.push_str(&bot_subagent_ctx);
+    }
 
     let max_output_tokens = crate::chat::model_metadata::chat_max_output_tokens_on_wire(
         Some(&provider),
@@ -949,7 +948,23 @@ pub(crate) async fn run_child_session(
         settings.chat.max_output_tokens,
     );
     let max_steps = spec.definition.max_steps.unwrap_or(40);
-    let bot_tools = crate::chat::tool_runtime::BotToolScope::for_conversation(app, &parent_conv)?;
+    let bot_tools = if let Some(bot_id) = parent_conv
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        // Only inject parent Bot Vault plaintext env vars when the subagent's working directory
+        // stays inside the Bot's own trusted home directory; external code repos get `direct = false`.
+        let direct = bot_home
+            .as_deref()
+            .is_some_and(|home| is_path_within_bot_home(&cwd, home));
+        Some(crate::chat::tool_runtime::BotToolScope::for_bot(
+            app, bot_id, direct,
+        )?)
+    } else {
+        crate::chat::tool_runtime::BotToolScope::for_conversation(app, &parent_conv)?
+    };
     let language = crate::settings::resolve_chat_language(&settings);
 
     let host = Arc::new(ChildAgentHost {
@@ -1180,9 +1195,196 @@ pub(crate) async fn run_child_session(
     })
 }
 
+fn is_path_within_bot_home(cwd: &std::path::Path, bot_home: &std::path::Path) -> bool {
+    // Fail-closed: if either path cannot be canonicalized (missing, unreadable, or invalid),
+    // never inject parent Bot Vault plaintext env vars into child commands.
+    let Ok(norm_cwd) = std::fs::canonicalize(cwd) else {
+        return false;
+    };
+    let Ok(norm_home) = std::fs::canonicalize(bot_home) else {
+        return false;
+    };
+    norm_cwd == norm_home || norm_cwd.starts_with(&norm_home)
+}
+
+fn extract_soul_boundary_summary(soul: &str) -> Option<String> {
+    const MAX_ROLE_CHARS: usize = 200;
+    const MAX_BOUNDARY_CHARS: usize = 800;
+    const MAX_FALLBACK_CHARS: usize = 600;
+
+    let trimmed = soul.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let truncate = |s: &str, max_chars: usize| -> String {
+        let mut chars = s.chars();
+        let head: String = chars.by_ref().take(max_chars).collect();
+        if chars.next().is_some() {
+            format!("{head}…")
+        } else {
+            head
+        }
+    };
+
+    let role_line = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| truncate(line, MAX_ROLE_CHARS));
+
+    let mut boundary_lines = Vec::new();
+    let mut in_boundary = false;
+    for line in trimmed.lines() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            let lower = t.to_lowercase();
+            let is_boundary_heading = lower.contains("边界")
+                || lower.contains("禁忌")
+                || lower.contains("红线")
+                || lower.contains("boundar")
+                || lower.contains("constraint")
+                || lower.contains("guardrail");
+            if is_boundary_heading {
+                in_boundary = true;
+                boundary_lines.push(t);
+                continue;
+            }
+            if in_boundary {
+                break;
+            }
+        } else if in_boundary {
+            boundary_lines.push(line.trim_end());
+        }
+    }
+
+    let boundary_block = boundary_lines.join("\n").trim().to_string();
+    let mut parts = Vec::new();
+    if let Some(role) = role_line {
+        parts.push(role);
+    }
+    if !boundary_block.is_empty() {
+        parts.push(truncate(&boundary_block, MAX_BOUNDARY_CHARS));
+    }
+    if parts.is_empty() {
+        Some(truncate(trimmed, MAX_FALLBACK_CHARS))
+    } else if boundary_block.is_empty() {
+        Some(truncate(trimmed, MAX_FALLBACK_CHARS))
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
+fn build_bot_subagent_context(app: &AppHandle, parent_conv: &Conversation) -> Option<String> {
+    let effective_bot_id = parent_conv
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+                .and_then(|queue| {
+                    crate::chat::orchestration::effective_bot_scope(app, &queue, parent_conv)
+                        .ok()
+                        .flatten()
+                })
+        })?;
+
+    let bots = crate::bots::try_service(app)?;
+    let bot = bots.store.get_bot(&effective_bot_id).ok()?;
+
+    let mut sections = Vec::new();
+
+    let kb_ids = if parent_conv.bot_id.is_some() {
+        crate::bots::effective_knowledge_base_ids(app, parent_conv)
+    } else {
+        bot.knowledge_base_ids.clone()
+    };
+    let mounted_kbs = crate::bots::resolve_mounted_knowledge_bases(app, &kb_ids);
+    if !mounted_kbs.is_empty() {
+        let kb_lines: Vec<String> = mounted_kbs
+            .iter()
+            .map(|kb| format!("- 「{}」(kb_id: `{}`)", kb.name, kb.id))
+            .collect();
+        sections.push(format!(
+            "## 所属 Bot 已挂载知识库\n\
+             可调用 `knowledge_search`（传 `query`、可选 `kb_ids`/`top_k`）检索以下知识库，引用片段须原样保留 `[kb:…]` 标记：\n{}",
+            kb_lines.join("\n")
+        ));
+    }
+
+    if let Ok(soul_doc) = bots.store.read_soul_document(&bot.id) {
+        if let Some(summary) = extract_soul_boundary_summary(&soul_doc.content) {
+            sections.push(format!(
+                "## 所属 Bot（「{}」）SOUL.md 边界摘要\n<bot_soul_summary>\n{}\n</bot_soul_summary>",
+                bot.name, summary
+            ));
+        }
+    }
+
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_within_bot_home_distinguishes_home_from_external_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let bot_home = dir.path().join("bots").join("helper");
+        let nested = bot_home.join("references");
+        let external_repo = dir.path().join("projects").join("kivio");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&external_repo).unwrap();
+
+        assert!(is_path_within_bot_home(&bot_home, &bot_home));
+        assert!(is_path_within_bot_home(&nested, &bot_home));
+        assert!(!is_path_within_bot_home(&external_repo, &bot_home));
+
+        // Traversal via `..` out of bot_home must return false.
+        let traversal = bot_home
+            .join("..")
+            .join("..")
+            .join("projects")
+            .join("kivio");
+        assert!(!is_path_within_bot_home(&traversal, &bot_home));
+
+        // Fail-closed on nonexistent cwd or nonexistent bot_home (including `..` inside missing path).
+        assert!(!is_path_within_bot_home(
+            &bot_home.join("nonexistent-dir"),
+            &bot_home
+        ));
+        assert!(!is_path_within_bot_home(
+            &bot_home.join("..").join("missing-repo"),
+            &bot_home
+        ));
+        assert!(!is_path_within_bot_home(
+            &bot_home,
+            &dir.path().join("bots").join("missing-home")
+        ));
+
+        // Symlink inside bot_home pointing outside must not pass canonicalized containment check.
+        let escape_link = bot_home.join("escape-link");
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink(&external_repo, &escape_link).is_ok();
+        #[cfg(windows)]
+        let link_created = std::os::windows::fs::symlink_dir(&external_repo, &escape_link).is_ok();
+        if link_created {
+            assert!(!is_path_within_bot_home(&escape_link, &bot_home));
+        }
+    }
+
+    #[test]
+    fn soul_boundary_summary_extracts_role_and_boundary_section() {
+        let soul = "# 研发助理\n\n负责代码审查与问题定位。\n\n## 工作方式\n很长的步骤说明。\n\n## 边界与禁忌\n- 未经主人同意不得推送远端分支\n- 不得输出任何密钥\n";
+        let summary = extract_soul_boundary_summary(soul).unwrap();
+        assert!(summary.contains("负责代码审查与问题定位"));
+        assert!(summary.contains("## 边界与禁忌"));
+        assert!(summary.contains("未经主人同意不得推送远端分支"));
+        assert!(!summary.contains("很长的步骤说明"));
+    }
 
     fn settings() -> Settings {
         crate::host_wiring::install_all_hosts();

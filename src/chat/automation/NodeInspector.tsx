@@ -1,12 +1,17 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { Play, Plus, Sparkles, Trash2 } from 'lucide-react'
+import { Monitor, Play, Plus, RefreshCw, Sparkles, Trash2 } from 'lucide-react'
 import { Button, IconButton } from '../../components/Button'
 import { FieldBlock, HotkeyInput, Input, Select, TextArea, Toggle } from '../../settings/public/controls'
 import { buildHotkey } from '../../settings/public/hotkeys'
 import { useLang, useT } from '../../components/i18n'
-import { BotAvatar, resolveBotByRef, useBotsSnapshot } from '../public/bots'
+import { portableBotAvatar } from '../../api/botContracts'
+import { BotAvatar } from '../public/bots'
 import { catalogEntry } from './nodeCatalog'
 import { AgentInspector } from './AgentInspector'
+import {
+  useAutomationBotDirectory,
+  type ResolvedAutomationBot,
+} from './useAutomationBotDirectory'
 import {
   AGENT_SLOTS,
   agentSlotLabel,
@@ -21,6 +26,7 @@ import {
   type Automation,
   type BotNodeData,
   type BotNodeMode,
+  type BotOutputFormat,
   type ClipboardOp,
   type CommandData,
   type FileOp,
@@ -90,7 +96,14 @@ export function NodeInspector({
   const t = useT()
   const english = useLang() === 'en'
   const say = (zh: string, en: string) => (english ? en : zh)
-  const { bots } = useBotsSnapshot()
+  const {
+    localBots,
+    localLabel,
+    remoteGroups,
+    loadingPeers,
+    refresh: refreshPeerBots,
+    resolveBot,
+  } = useAutomationBotDirectory({ active: node.type === 'action.bot' })
   const [recordingHotkey, setRecordingHotkey] = useState(false)
   const entry = catalogEntry(node.type)
   const patchData = (data: FlowNode['data']) => onChange({ ...node, data })
@@ -140,20 +153,48 @@ export function NodeInspector({
   ]
   const botData: BotNodeData = {
     botId: node.data.bot?.botId ?? '',
+    environmentId: node.data.bot?.environmentId,
+    environmentLabel: node.data.bot?.environmentLabel,
+    botName: node.data.bot?.botName,
+    botAvatar: node.data.bot?.botAvatar,
+    botColor: node.data.bot?.botColor,
     mode: node.data.bot?.mode ?? 'inline',
     prompt: node.data.bot?.prompt ?? '',
     subject: node.data.bot?.subject ?? '',
     newTopic: node.data.bot?.newTopic ?? false,
+    silenceOnNoUpdate: node.data.bot?.silenceOnNoUpdate ?? false,
+    outputFormat: node.data.bot?.outputFormat ?? 'text',
+    outputSchema: node.data.bot?.outputSchema ?? '',
   }
-  const selectedBot = botData.botId
-    ? resolveBotByRef(bots, { id: botData.botId, name: botData.botId }) ?? null
-    : null
+  const selectedBot = resolveBot(botData)
   const patchBot = (next: Partial<BotNodeData>, nextLabel?: string) =>
     patchData({
       ...node.data,
       ...(nextLabel !== undefined ? { label: nextLabel } : {}),
       bot: { ...botData, ...next },
     })
+  const selectBotOption = (bot: ResolvedAutomationBot) => {
+    const currentLabel = node.data.label?.trim() ?? ''
+    const prevAutoNames = new Set(
+      [
+        t.chatAutomationActionBot,
+        selectedBot?.name ?? '',
+        selectedBot?.environmentLabel ? `${selectedBot.environmentLabel} · ${selectedBot.name}` : '',
+      ].filter(Boolean),
+    )
+    const shouldSyncLabel = !currentLabel || prevAutoNames.has(currentLabel)
+    patchBot(
+      {
+        botId: bot.id,
+        environmentId: bot.isRemote ? bot.environmentId : undefined,
+        environmentLabel: bot.isRemote ? bot.environmentLabel : undefined,
+        botName: bot.name,
+        botAvatar: portableBotAvatar(bot.avatar),
+        botColor: bot.color,
+      },
+      shouldSyncLabel ? bot.name : undefined,
+    )
+  }
 
   useEffect(() => {
     setRecordingHotkey(false)
@@ -362,18 +403,33 @@ export function NodeInspector({
 
           {node.type === 'action.bot' ? (
             <>
-              <FieldBlock label={say('选择数字员工', 'Select Bot')}>
-                {bots.length === 0 ? (
+              <FieldBlock
+                label={remoteGroups.length > 0 || selectedBot?.isRemote ? (
+                  <span className="inline-flex w-full items-center justify-between gap-2">
+                    <span>{say('选择数字员工', 'Select Bot')}</span>
+                    <IconButton
+                      size="xs"
+                      variant="ghost"
+                      disabled={loadingPeers}
+                      label={say('刷新已连接设备上的数字员工', 'Refresh Bots on linked devices')}
+                      onClick={() => void refreshPeerBots()}
+                    >
+                      <RefreshCw size={12} className={loadingPeers ? 'kv-automation-spin' : undefined} />
+                    </IconButton>
+                  </span>
+                ) : say('选择数字员工', 'Select Bot')}
+              >
+                {localBots.length === 0 && remoteGroups.every((g) => g.bots.length === 0) ? (
                   <p className="kv-automation-inspector-foot">
                     {say(
-                      '当前还没有创建数字员工。请先从左侧栏新建数字员工，再回来选择它参与流程。',
-                      'No Bots created yet. Create a Bot from the sidebar first, then assign it here.',
+                      '当前还没有创建数字员工。请先从左侧栏新建数字员工（或在多设备工作台连接已配置数字员工的设备），再回来选择它参与流程。',
+                      'No Bots available yet. Create a Bot from the sidebar or connect another device with Bots first.',
                     )}
                   </p>
-                ) : (
+                ) : remoteGroups.length === 0 && !selectedBot?.isRemote ? (
                   <div className="kv-automation-runtime-grid" role="radiogroup" aria-label={say('选择数字员工', 'Select Bot')}>
-                    {bots.map((bot) => {
-                      const active = selectedBot ? selectedBot.id === bot.id : botData.botId === bot.id
+                    {localBots.map((bot) => {
+                      const active = !selectedBot?.isRemote && (selectedBot ? selectedBot.id === bot.id : botData.botId === bot.id)
                       return (
                         <button
                           key={bot.id}
@@ -381,16 +437,7 @@ export function NodeInspector({
                           role="radio"
                           aria-checked={active}
                           className={`kv-automation-runtime-chip${active ? ' is-active' : ''}`}
-                          onClick={() => {
-                            const currentLabel = node.data.label?.trim() ?? ''
-                            const shouldSyncLabel = !currentLabel
-                              || currentLabel === t.chatAutomationActionBot
-                              || (selectedBot && currentLabel === selectedBot.name)
-                            patchBot(
-                              { botId: bot.id },
-                              shouldSyncLabel ? bot.name : undefined,
-                            )
-                          }}
+                          onClick={() => selectBotOption(bot)}
                         >
                           <BotAvatar avatar={bot.avatar} color={bot.color} size={16} paused={bot.paused} />
                           <span className="truncate">{bot.name}</span>
@@ -398,6 +445,106 @@ export function NodeInspector({
                       )
                     })}
                   </div>
+                ) : (
+                  <div className="flex flex-col gap-3" role="radiogroup" aria-label={say('选择数字员工', 'Select Bot')}>
+                    <div className="flex flex-col gap-1.5">
+                      <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                        <Monitor size={11} aria-hidden />
+                        <span className="truncate">
+                          {localLabel
+                            ? `${say('本机', 'This device')} · ${localLabel}`
+                            : say('本机数字员工', 'Local Bots')}
+                        </span>
+                      </div>
+                      {localBots.length === 0 ? (
+                        <p className="text-[11.5px] text-[var(--text-muted)]">
+                          {say('本机暂无数字员工', 'No local Bots on this host')}
+                        </p>
+                      ) : (
+                        <div className="kv-automation-runtime-grid">
+                          {localBots.map((bot) => {
+                            const active = !selectedBot?.isRemote && (selectedBot ? selectedBot.id === bot.id : botData.botId === bot.id)
+                            return (
+                              <button
+                                key={`local:${bot.id}`}
+                                type="button"
+                                role="radio"
+                                aria-checked={active}
+                                className={`kv-automation-runtime-chip${active ? ' is-active' : ''}`}
+                                onClick={() => selectBotOption(bot)}
+                              >
+                                <BotAvatar avatar={bot.avatar} color={bot.color} size={16} paused={bot.paused} />
+                                <span className="truncate">{bot.name}</span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {remoteGroups.map((group) => (
+                      <div key={group.environmentId} className="flex flex-col gap-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[var(--text-muted)]">
+                          <span className="inline-flex min-w-0 items-center gap-1.5">
+                            <Monitor size={11} aria-hidden />
+                            <span className="truncate">{group.label}</span>
+                          </span>
+                          {!group.reachable && (
+                            <span className="kv-automation-node-pill">
+                              {say('暂不可达', 'Offline')}
+                            </span>
+                          )}
+                        </div>
+                        {group.bots.length === 0 ? (
+                          <p className="text-[11.5px] text-[var(--text-muted)]">
+                            {group.reachable
+                              ? say('该设备暂无可用数字员工', 'No Bots on this device')
+                              : say('设备离线或尚未唤醒，重连后可刷新列表', 'Device is offline; refresh once it reconnects')}
+                          </p>
+                        ) : (
+                          <div className="kv-automation-runtime-grid">
+                            {group.bots.map((bot) => {
+                              const active = Boolean(
+                                selectedBot?.isRemote
+                                  && selectedBot.environmentId === group.environmentId
+                                  && selectedBot.id === bot.id,
+                              )
+                              return (
+                                <button
+                                  key={`${group.environmentId}:${bot.id}`}
+                                  type="button"
+                                  role="radio"
+                                  aria-checked={active}
+                                  className={`kv-automation-runtime-chip${active ? ' is-active' : ''}`}
+                                  onClick={() => selectBotOption(bot)}
+                                >
+                                  <BotAvatar avatar={bot.avatar} color={bot.color} size={16} paused={bot.paused} />
+                                  <span className="truncate">{bot.name}</span>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+
+                    {selectedBot?.isRemote && selectedBot.fromSnapshotFallback && (
+                      <p className="kv-automation-inspector-note">
+                        {say(
+                          `已绑定设备「${selectedBot.environmentLabel}」上的「${selectedBot.name}」（当前离线或等待重连）。`,
+                          `Bound to "${selectedBot.name}" on "${selectedBot.environmentLabel}" (currently offline).`,
+                        )}
+                      </p>
+                    )}
+                  </div>
+                )}
+                {selectedBot?.isRemote && (
+                  <p className="kv-automation-inspector-note">
+                    {say(
+                      `跨设备执行：将在设备「${selectedBot.environmentLabel}」上以该数字员工的大脑与家目录后台运行（宿主直连优先、Kivio Link 隧道兜底，关闭客户端窗口仍可自动完成）。`,
+                      `Cross-device: runs headlessly on "${selectedBot.environmentLabel}" using its brain and home folder (direct-first with Kivio Link tunnel fallback, even with UI closed).`,
+                    )}
+                  </p>
                 )}
               </FieldBlock>
 
@@ -429,7 +576,7 @@ export function NodeInspector({
                         'Sends this step into the Bot’s chat as a formal handoff and wakes it up to follow through.',
                       )
                     : say(
-                        '以该数字员工的大脑、SOUL.md、MEMORY.md 与事项工具在后台完成处理，并把输出传给下一个节点（如第二位数字员工）。',
+                        '以该数字员工的大脑、SOUL.md、MEMORY.md 与事项工具在后台完成处理，并把输出传给下一个节点（如另一台设备上的第二位数字员工）。',
                         'Runs headlessly with this Bot’s brain, SOUL.md, MEMORY.md, and Items tools, passing its output to the next step.',
                       )}
                 </p>
@@ -460,8 +607,8 @@ export function NodeInspector({
                   rows={5}
                   value={botData.prompt}
                   placeholder={say(
-                    '写明要这位数字员工做的事；需要承接上一步结果时插入 {{output}}。',
-                    'Describe what this Bot should do; use {{output}} to include the previous step’s output.',
+                    '写明要这位数字员工做的事；需要承接上一步结果时插入 {{output}} 或 {{json.字段}}。',
+                    'Describe what this Bot should do; use {{output}} or {{json.field}} to include upstream data.',
                   )}
                   onChange={(prompt) => patchBot({ prompt })}
                 />
@@ -470,6 +617,91 @@ export function NodeInspector({
                   onInsert={() => patchBot({ prompt: appendOutputToken(botData.prompt) })}
                 />
               </FieldBlock>
+
+              {botData.mode !== 'handoff' ? (
+                <>
+                  <div className="kv-automation-inspector-toggle">
+                    <span>{say('无异常时静默跳过后续步骤', 'Stay silent when nothing needs attention')}</span>
+                    <Toggle
+                      checked={botData.silenceOnNoUpdate ?? false}
+                      onChange={(silenceOnNoUpdate) => patchBot({ silenceOnNoUpdate })}
+                      ariaLabel={say('无异常时静默跳过后续步骤', 'Stay silent when nothing needs attention')}
+                    />
+                  </div>
+                  {botData.silenceOnNoUpdate ? (
+                    <p className="kv-automation-inspector-note">
+                      {say(
+                        '适用于定时巡检、监控与复核：当数字员工判定无新变化或无需处理时自动返回 NO_UPDATE，静默结束当前分支，避免无效通知打扰。',
+                        'Great for patrol & monitoring: if nothing needs attention, the Bot signals NO_UPDATE and quietly stops downstream steps on this branch.',
+                      )}
+                    </p>
+                  ) : null}
+
+                  <FieldBlock label={say('交接输出格式', 'Handoff output format')}>
+                    <div className="kv-seg kv-workbench-tabs" role="radiogroup" aria-label={say('交接输出格式', 'Handoff output format')}>
+                      {([
+                        ['text', say('自由文本', 'Free text')],
+                        ['json', say('JSON 结构化交接', 'Structured JSON')],
+                      ] as const).map(([fmtValue, fmtLabel]) => {
+                        const currentFmt: BotOutputFormat = botData.outputFormat === 'json' ? 'json' : 'text'
+                        return (
+                          <button
+                            key={fmtValue}
+                            type="button"
+                            role="radio"
+                            aria-checked={currentFmt === fmtValue}
+                            className={currentFmt === fmtValue ? 'active' : ''}
+                            onClick={() => patchBot({ outputFormat: fmtValue })}
+                          >
+                            {fmtLabel}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </FieldBlock>
+
+                  {botData.outputFormat === 'json' ? (
+                    <FieldBlock label={say('期望 JSON 字段示例或 Schema（可选）', 'Expected JSON example or Schema (optional)')}>
+                      <TextArea
+                        mono
+                        rows={4}
+                        value={botData.outputSchema ?? ''}
+                        placeholder={'{\n  "summary": "",\n  "riskLevel": "low",\n  "actionItems": []\n}'}
+                        onChange={(outputSchema) => patchBot({ outputSchema })}
+                      />
+                      <div className="kv-automation-quick-vars">
+                        <button
+                          type="button"
+                          className="kv-automation-quick-var"
+                          onClick={() => {
+                            if (botData.outputSchema?.trim()) return
+                            patchBot({
+                              outputSchema: JSON.stringify(
+                                {
+                                  summary: english ? 'Concise conclusion' : '核心结论摘要',
+                                  riskLevel: 'low',
+                                  actionItems: [],
+                                },
+                                null,
+                                2,
+                              ),
+                            })
+                          }}
+                        >
+                          <Sparkles size={11} strokeWidth={2} aria-hidden />
+                          <span>{say('+ 填入标准交接 JSON 模板', '+ Insert handoff JSON template')}</span>
+                        </button>
+                      </div>
+                      <p className="kv-automation-inspector-note">
+                        {say(
+                          '既可粘贴字段示例（自动校验顶层字段齐全），也可粘贴标准 JSON Schema。下游节点可直接用 {{json.summary}} 或在下方「插入上游数据」点选字段。',
+                          'Paste either an example JSON object (verifies top-level keys) or a JSON Schema. Downstream steps can reference fields via {{json.summary}}.',
+                        )}
+                      </p>
+                    </FieldBlock>
+                  ) : null}
+                </>
+              ) : null}
             </>
           ) : null}
 

@@ -198,6 +198,7 @@ pub fn validate_and_apply_tidy_ops(
         .collect();
 
     let max_elimination = (encoded.len() / 4).max(1);
+    let max_demote = (encoded.len() * 2 / 5).max(1);
     let mut eliminated_count = 0usize;
     let mut touched_indices: HashSet<usize> = HashSet::new();
     let mut removed_indices: HashSet<usize> = HashSet::new();
@@ -313,9 +314,12 @@ pub fn validate_and_apply_tidy_ops(
                     skipped_invalid_ops += 1;
                     continue;
                 };
-                if indices
-                    .iter()
-                    .any(|&i| touched_indices.contains(&i) || encoded[i].locked)
+                let unique: HashSet<usize> = indices.iter().copied().collect();
+                if unique.len() != indices.len()
+                    || demoted_moved + indices.len() > max_demote
+                    || indices
+                        .iter()
+                        .any(|&i| touched_indices.contains(&i) || encoded[i].locked)
                 {
                     skipped_invalid_ops += 1;
                     continue;
@@ -384,6 +388,7 @@ pub fn validate_and_apply_tidy_ops(
         atomic_write_text(&archive_path, &next_archive)?;
     }
 
+    let mut added_diffs = Vec::new();
     for (topic_slug, moved_lines) in &demote_buckets {
         let topic_path = memory_dir.join(format!("{topic_slug}.md"));
         let existing_topic =
@@ -398,6 +403,22 @@ pub fn validate_and_apply_tidy_ops(
             next_topic.push('\n');
         }
         atomic_write_text(&topic_path, &next_topic)?;
+
+        let topic_rel = format!("memory/{topic_slug}.md");
+        let already_indexed = parsed
+            .preamble_lines
+            .iter()
+            .chain(kept_facts.iter())
+            .any(|line| line.contains(&topic_rel));
+        if !already_indexed {
+            let index_line =
+                format!("- 专题笔记：`{topic_rel}`（相关明细已下沉归档，需要时按需读取）");
+            added_diffs.push(MemoryLineDiff {
+                line: index_line.clone(),
+                after: kept_facts.last().cloned(),
+            });
+            kept_facts.push(index_line);
+        }
     }
 
     let next_memory = rebuild_memory_document(&parsed.preamble_lines, &kept_facts);
@@ -411,7 +432,7 @@ pub fn validate_and_apply_tidy_ops(
         Some(&format!(
             "整理合并 {merged_removed} 条，归档 {retired_removed} 条，下沉专题 {demoted_moved} 条"
         )),
-        &[],
+        &added_diffs,
         &removed_diffs,
         true,
     )?;
@@ -619,6 +640,10 @@ mod tests {
         assert!(after_doc.content.contains("周会改到每周四下午三点"));
         assert!(!after_doc.content.contains("周会定在每周三上午十点"));
         assert!(!after_doc.content.contains("构建命令是 npm run typecheck"));
+        assert!(
+            after_doc.content.contains("memory/build-commands.md"),
+            "demote must leave a topic index pointer in MEMORY.md"
+        );
 
         let home = store.bot_home_dir(&bot);
         let archive = fs::read_to_string(home.join("memory/archive.md")).unwrap();
@@ -627,10 +652,95 @@ mod tests {
         let topic = fs::read_to_string(home.join("memory/build-commands.md")).unwrap();
         assert!(topic.contains("仓库构建命令是 npm run typecheck"));
 
-        // 1-Click Undo restores all 3 lines back into MEMORY.md!
+        // 1-Click Undo restores all 3 lines back into MEMORY.md and removes the auto-added index line!
         let restored =
             undo_memory_change(&store, &bot.id, outcome.history_id.as_deref().unwrap()).unwrap();
         assert!(restored.contains("周会定在每周三上午十点"));
         assert!(restored.contains("仓库构建命令是 npm run typecheck"));
+        assert!(!restored.contains("memory/build-commands.md"));
+    }
+
+    #[test]
+    fn demote_rejects_duplicate_refs_enforces_ratio_cap_and_avoids_duplicate_index_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "专题整理员".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let initial = "# Memory\n\n\
+            - 2026-12-01 部署节点 A 位于东京\n\
+            - 2026-12-02 部署节点 B 位于新加坡\n\
+            - 2026-12-03 部署节点 C 位于法兰克福\n\
+            - 2026-12-04 部署节点 D 位于圣何塞\n\
+            - 2026-12-05 部署节点 E 位于悉尼\n";
+        let doc = store
+            .write_home_doc_cas(&bot.id, "MEMORY.md", initial, None)
+            .unwrap();
+        let parsed = parse_memory_document(&doc.content);
+        let enc = encode_fact_lines(&parsed.fact_lines);
+
+        // 5 facts -> 40% demote cap = 2.
+        // 1) Duplicate ref in lines -> skipped
+        // 2) Demoting 3 lines (> 2 cap) -> skipped
+        // 3) Valid demote of 1 line -> applied and leaves index pointer
+        let ops = vec![
+            TidyOp::Demote {
+                lines: Some(vec![enc[0].ref_token.clone(), enc[0].ref_token.clone()]),
+                range: None,
+                topic: "infra".into(),
+            },
+            TidyOp::Demote {
+                lines: Some(vec![
+                    enc[0].ref_token.clone(),
+                    enc[1].ref_token.clone(),
+                    enc[2].ref_token.clone(),
+                ]),
+                range: None,
+                topic: "infra".into(),
+            },
+            TidyOp::Demote {
+                lines: Some(vec![enc[0].ref_token.clone()]),
+                range: None,
+                topic: "infra".into(),
+            },
+        ];
+        let outcome = validate_and_apply_tidy_ops(&store, &bot.id, &doc.signature, &ops).unwrap();
+        assert_eq!(outcome.applied_ops, 1);
+        assert_eq!(outcome.demoted_moved, 1);
+        assert_eq!(outcome.skipped_invalid_ops, 2);
+
+        let after_first = store.read_memory_document(&bot.id).unwrap();
+        assert_eq!(after_first.content.matches("memory/infra.md").count(), 1);
+        let parsed_after = parse_memory_document(&after_first.content);
+        let enc_after = encode_fact_lines(&parsed_after.fact_lines);
+        let index_entry = enc_after
+            .iter()
+            .find(|e| e.raw_line.contains("memory/infra.md"))
+            .expect("index line should exist in MEMORY.md");
+        assert!(
+            index_entry.locked,
+            "auto-added topic index line must be locked against future Tidy-Up removal"
+        );
+
+        // Second demote to the same topic must NOT add a duplicate index line
+        let next_target = enc_after
+            .iter()
+            .find(|e| e.raw_line.contains("新加坡"))
+            .unwrap();
+        let second_ops = vec![TidyOp::Demote {
+            lines: Some(vec![next_target.ref_token.clone()]),
+            range: None,
+            topic: "infra".into(),
+        }];
+        let second_outcome =
+            validate_and_apply_tidy_ops(&store, &bot.id, &after_first.signature, &second_ops)
+                .unwrap();
+        assert_eq!(second_outcome.demoted_moved, 1);
+        let after_second = store.read_memory_document(&bot.id).unwrap();
+        assert_eq!(after_second.content.matches("memory/infra.md").count(), 1);
     }
 }

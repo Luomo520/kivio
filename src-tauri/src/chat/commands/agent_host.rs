@@ -739,7 +739,12 @@ impl crate::chat::tool_runtime::ToolDispatcher for RegistryToolExecutor {
         Box::pin(async move {
             let result_arguments = arguments.clone();
             let output: crate::mcp::types::McpToolCallResult = async {
-                if ctx.depth == 0 {
+                if ctx.depth == 0
+                    && ctx.run_tools.iter().any(|candidate| {
+                        candidate.source == "native"
+                            && crate::chat::goal::is_goal_tool_name(&candidate.name)
+                    })
+                {
                     let (app, id) = (self.app.clone(), ctx.conversation_id.to_string());
                     // Full-file read + deserialize: keep it off the async worker's stack and thread.
                     if let Ok(Ok(conversation)) = tokio::task::spawn_blocking(move || {

@@ -76,6 +76,31 @@ describe('webSearchCardView', () => {
     expect(view).toEqual({ provider: 'Exa', queries: [], citations: [] })
     expect(webSearchCardView(tool({ structured_content: undefined }))).toBeNull()
   })
+
+  it('hoists deduplicated sequential webCitations from code_exec and returns null when absent', () => {
+    expect(webSearchCardView(tool({ toolName: 'code_exec', structured_content: { type: 'code_exec' } }))).toBeNull()
+    const view = webSearchCardView(
+      tool({
+        toolName: 'code_exec',
+        structured_content: {
+          type: 'code_exec',
+          webCitations: [
+            { title: 'First', url: 'https://a.example/1' },
+            { title: 'Duplicate', url: 'https://a.example/1' },
+            { title: 'No url' },
+            { title: 'Second', url: 'https://www.b.example/2', snippet: 'details', published_date: '2026-02-01' },
+          ],
+        },
+      }),
+    )
+    expect(view).toEqual({
+      queries: [],
+      citations: [
+        { n: 1, title: 'First', url: 'https://a.example/1', host: 'a.example' },
+        { n: 2, title: 'Second', url: 'https://www.b.example/2', host: 'b.example', snippet: 'details', publishedDate: '2026-02-01' },
+      ],
+    })
+  })
 })
 
 describe('isWebCitation', () => {

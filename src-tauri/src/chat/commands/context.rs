@@ -5,7 +5,8 @@ use serde_json::Value;
 
 use crate::chat::agent_preparation as agent_prepare;
 use crate::chat::context_policy::{
-    decay_warning_for, estimate_request_tokens, summarize_runtime_history, SUMMARY_OUTPUT_TOKENS,
+    decay_warning_for, estimate_request_tokens, summarize_runtime_history_with_instructions,
+    SUMMARY_OUTPUT_TOKENS,
 };
 use crate::chat::model::openai_messages_from_model_messages;
 use crate::chat::model_metadata::context_window_for_model;
@@ -115,16 +116,31 @@ pub(crate) async fn chat_compress_context(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<serde_json::Value, String> {
+    chat_compress_context_with_instructions(app, state, conversation_id, None).await
+}
+
+pub(crate) async fn chat_compress_context_with_instructions(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    conversation_id: String,
+    custom_instructions: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let custom_instructions = custom_instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let _reservation =
         super::reply_runtime::ChatSendReservation::try_acquire(state.inner(), &conversation_id)
             .ok_or(super::reply_runtime::CHAT_REPLY_BUSY_ERROR)?;
     let mut conversation = load_conversation(&app, &conversation_id)?;
     if conversation.agent_runtime.is_external() {
         let context_state_after_compact =
-            crate::external_agents::compact::request_external_compaction(
+            crate::external_agents::compact::request_external_compaction_with_instructions(
                 &app,
                 &state,
                 &mut conversation,
+                custom_instructions.as_deref(),
             )
             .await?;
         // 同 `chat_get_context_stats`：压缩**已经发生**了，落盘缓存抢不到版本不该报错。
@@ -159,7 +175,7 @@ pub(crate) async fn chat_compress_context(
     // Reload after admission, then CAS the summary and retained messages as one update.
     conversation = load_conversation(&app, &conversation_id)?;
     let compacted = tokio::select! {
-        result = compress_conversation_context(&app, &state, &mut conversation) => result?,
+        result = compress_conversation_context_with_instructions(&app, &state, &mut conversation, custom_instructions.as_deref()) => result?,
         _ = super::interaction::wait_for_chat_cancel(state.inner(), &conversation_id, generation) => return Err("压缩已停止".into()),
     };
     if !state
@@ -788,10 +804,11 @@ pub(super) fn manual_compaction_already_current(
 /// Manual compaction of the whole live history. Returns `false` when no shorter context
 /// can be produced. The summary and exact remaining body are persisted together by
 /// the conversation CAS.
-pub(super) async fn compress_conversation_context(
+pub(super) async fn compress_conversation_context_with_instructions(
     app: &AppHandle,
     state: &State<'_, AppState>,
     conversation: &mut Conversation,
+    custom_instructions: Option<&str>,
 ) -> Result<bool, String> {
     crate::chat::session_history::ensure_migrated(conversation)?;
     let settings = state.settings_read().clone();
@@ -844,7 +861,7 @@ pub(super) async fn compress_conversation_context(
         .ok_or("没有足够的历史可以压缩")?
         .id
         .clone();
-    let outcome = summarize_runtime_history(
+    let outcome = summarize_runtime_history_with_instructions(
         state.inner(),
         provider,
         model,
@@ -864,6 +881,7 @@ pub(super) async fn compress_conversation_context(
         .min(SUMMARY_OUTPUT_TOKENS),
         &conversation.id,
         &until,
+        custom_instructions,
         None,
         None,
     )

@@ -56,7 +56,6 @@ const sampleBaseBot: BotSummary = {
   tidyUp: { enabled: true, every: 'night', consecutiveFailures: 0 },
   itemsStaleDays: 7,
   itemsSeenEventId: 0,
-  connector: null,
   sortOrder: 0,
   createdAt: 1700000000,
   updatedAt: 1700000100,

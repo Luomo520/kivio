@@ -8,7 +8,7 @@ use kivio_host_core::settings::{ChatMcpServer, Settings, WebSearchProvider};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::native_tools::{FileMutationResult, ReadFileResult};
+use crate::native_tools::{FileMutationResult, ReadFileResult, ShellToolOutcome};
 
 use super::manager::{McpEventSink, McpManager};
 use super::types::{
@@ -903,6 +903,27 @@ pub fn read_file_tool_result(result: ReadFileResult) -> Result<McpToolCallResult
     })
 }
 
+/// Converts a shell command output + typed [`ShellToolOutcome`] into an [`McpToolCallResult`].
+/// Foreground non-zero exit codes set `is_error = true` while preserving `structured_content`
+/// (`exit_code`, `truncated`, `offloaded_log_paths`) so callers like `code_exec` can distinguish
+/// completed non-zero exits from policy/spawn/timeout failures.
+pub fn shell_tool_result(
+    content: String,
+    outcome: ShellToolOutcome,
+) -> Result<McpToolCallResult, String> {
+    let is_error = outcome.job_id.is_none() && outcome.exit_code.is_some_and(|code| code != 0);
+    let structured = serde_json::to_value(&outcome)
+        .map_err(|err| format!("Serialize shell tool outcome failed: {err}"))?;
+    Ok(McpToolCallResult {
+        content,
+        is_error,
+        raw: structured.clone(),
+        artifacts: Vec::new(),
+        structured_content: Some(structured),
+        follow_up_user_messages: Vec::new(),
+    })
+}
+
 fn format_read_file_for_model(result: &ReadFileResult) -> String {
     let mut out = format!(
         "{} — lines {}-{} of {}",
@@ -1017,6 +1038,52 @@ mod tests {
             output.content,
             "src/App.tsx — lines 1-2 of 2\n     1\talpha\n     2\tbeta"
         );
+    }
+
+    #[test]
+    fn shell_tool_result_preserves_structured_outcome_on_nonzero_exit() {
+        use crate::native_tools::BackgroundCommandStatus;
+        use std::path::PathBuf;
+
+        let log_path = PathBuf::from("/tmp/kivio-bash-test.log");
+        let outcome = ShellToolOutcome {
+            status: BackgroundCommandStatus::Exited { code: Some(2) },
+            exit_code: Some(2),
+            truncated: true,
+            stdout_offloaded: false,
+            stderr_offloaded: true,
+            offloaded_log_paths: vec![log_path.clone()],
+            job_id: None,
+            workspace_busy_at_start: None,
+        };
+        let res = shell_tool_result("exit_code: 2\nstderr:\nfailed".into(), outcome).unwrap();
+        assert!(res.is_error);
+        let structured = res.structured_content.as_ref().unwrap();
+        assert_eq!(structured["exit_code"], 2);
+        assert_eq!(structured["truncated"], true);
+        assert!(structured.get("stdout_offloaded").is_none());
+        assert_eq!(structured["stderr_offloaded"], true);
+        assert_eq!(
+            structured["offloaded_log_paths"],
+            serde_json::json!([log_path.to_string_lossy()])
+        );
+
+        // Background job query (`job_id: Some(...)`) stays non-error even if background job exited non-zero.
+        let bg_outcome = ShellToolOutcome {
+            status: BackgroundCommandStatus::Exited { code: Some(1) },
+            exit_code: Some(1),
+            truncated: false,
+            stdout_offloaded: false,
+            stderr_offloaded: false,
+            offloaded_log_paths: Vec::new(),
+            job_id: Some("job-1".into()),
+            workspace_busy_at_start: None,
+        };
+        let bg_res = shell_tool_result("job_id: job-1\nstatus: exited".into(), bg_outcome).unwrap();
+        assert!(!bg_res.is_error);
+        let bg_structured = bg_res.structured_content.as_ref().unwrap();
+        assert!(bg_structured.get("stdout_offloaded").is_none());
+        assert!(bg_structured.get("stderr_offloaded").is_none());
     }
 
     #[test]

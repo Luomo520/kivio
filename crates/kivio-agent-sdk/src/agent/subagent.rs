@@ -41,6 +41,15 @@ pub struct SubagentTaskArgs {
     pub background: bool,
     /// Optional external CLI runtime id or `"worktree"` isolation selector.
     pub runtime: Option<String>,
+    /// Optional registered Kivio project ID to route the child session into.
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// Optional flag to run the child session in a dedicated Git worktree.
+    #[serde(default)]
+    pub worktree: bool,
+    /// Optional Bot item number (`#N`) to automatically link this delegated task to.
+    #[serde(default)]
+    pub item_number: Option<i64>,
 }
 
 /// Terminal status of a completed or interrupted child session turn.
@@ -135,6 +144,27 @@ pub fn parse_task_arguments(
     };
 
     let runtime = non_empty_str("runtime");
+    let project_id = non_empty_str("project_id").or_else(|| non_empty_str("projectId"));
+
+    let worktree = match obj.get("worktree") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(other) => {
+            return Err(format!("`worktree` must be a boolean, got {other}."));
+        }
+    };
+
+    let item_number = match obj.get("item_number").or_else(|| obj.get("itemNumber")) {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(n) if n > 0 => Some(n),
+            _ => {
+                return Err(format!(
+                    "`item_number` must be a positive integer, got {value}."
+                ));
+            }
+        },
+    };
 
     Ok(SubagentTaskArgs {
         agent,
@@ -143,6 +173,9 @@ pub fn parse_task_arguments(
         session_id,
         background,
         runtime,
+        project_id,
+        worktree,
+        item_number,
     })
 }
 
@@ -268,7 +301,29 @@ pub fn build_task_model_tool(
         "runtime".into(),
         json!({
             "type": "string",
-            "description": "Optional external local CLI id (e.g. 'codex', 'claude') or 'worktree' isolation only when explicitly requested by the user."
+            "description": "Optional external local CLI id (e.g. 'codex', 'claude') or 'worktree' isolation selector."
+        }),
+    );
+    properties.insert(
+        "project_id".into(),
+        json!({
+            "type": "string",
+            "description": "Optional registered Kivio project ID to run the subagent in instead of the current working directory."
+        }),
+    );
+    properties.insert(
+        "worktree".into(),
+        json!({
+            "type": "boolean",
+            "description": "Optional. Set true to isolate work in a dedicated Git worktree (recommended when working in a registered project repository)."
+        }),
+    );
+    properties.insert(
+        "item_number".into(),
+        json!({
+            "type": "integer",
+            "minimum": 1,
+            "description": "Optional Bot item number (#N) to automatically link this delegated task to."
         }),
     );
 
@@ -306,6 +361,59 @@ mod tests {
         assert_eq!(parsed.session_id.as_deref(), Some("conv_sub_123"));
         assert!(parsed.background);
         assert_eq!(parsed.runtime, None);
+        assert_eq!(parsed.project_id, None);
+        assert!(!parsed.worktree);
+        assert_eq!(parsed.item_number, None);
+    }
+
+    #[test]
+    fn parses_project_worktree_and_item_number_arguments() {
+        let parsed = parse_task_arguments(
+            &json!({
+                "description": "Reproduce parser bug",
+                "prompt": "Reproduce and locate root cause",
+                "project_id": "proj_kivio",
+                "worktree": true,
+                "item_number": 7,
+            }),
+            "general",
+        )
+        .unwrap();
+        assert_eq!(parsed.project_id.as_deref(), Some("proj_kivio"));
+        assert!(parsed.worktree);
+        assert_eq!(parsed.item_number, Some(7));
+
+        let aliased = parse_task_arguments(
+            &json!({
+                "prompt": "Run checks",
+                "projectId": "proj_alt",
+                "itemNumber": 12,
+            }),
+            "general",
+        )
+        .unwrap();
+        assert_eq!(aliased.project_id.as_deref(), Some("proj_alt"));
+        assert!(!aliased.worktree);
+        assert_eq!(aliased.item_number, Some(12));
+
+        let bad_worktree =
+            parse_task_arguments(&json!({ "prompt": "Test", "worktree": "yes" }), "general")
+                .unwrap_err();
+        assert!(bad_worktree.contains("`worktree` must be a boolean"));
+
+        let bad_item =
+            parse_task_arguments(&json!({ "prompt": "Test", "item_number": 0 }), "general")
+                .unwrap_err();
+        assert!(bad_item.contains("`item_number` must be a positive integer"));
+    }
+
+    #[test]
+    fn build_task_model_tool_exposes_project_worktree_and_item_number() {
+        let tool = build_task_model_tool(&[], Some("general"), true);
+        let props = tool.input_schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("project_id"));
+        assert!(props.contains_key("worktree"));
+        assert!(props.contains_key("item_number"));
     }
 
     #[test]

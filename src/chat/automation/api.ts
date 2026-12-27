@@ -9,6 +9,7 @@ import type {
 
 export const automationApi = {
   list: () => api.automationList(),
+  peerBots: () => api.automationPeerBots(),
   get: (id: string) => api.automationGet(id),
   save: (automation: Automation) => api.automationSave(automation),
   remove: (id: string) => api.automationDelete(id),

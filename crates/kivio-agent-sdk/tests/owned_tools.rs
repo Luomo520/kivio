@@ -61,6 +61,7 @@ enum Behavior {
     Progress,
     Wait,
     Managed,
+    ManagedCancelWithLedger,
     PanicFactory,
     PanicPoll,
 }
@@ -114,7 +115,10 @@ impl ToolExecutor for Executor {
                 timeout_ms: self.timeout,
                 timeout_message: "timed out".into(),
                 output_limit: None,
-                drain_on_cancel: matches!(self.behavior, Behavior::Managed),
+                drain_on_cancel: matches!(
+                    self.behavior,
+                    Behavior::Managed | Behavior::ManagedCancelWithLedger
+                ),
                 feedback: vec![],
             }))
         })
@@ -152,6 +156,31 @@ impl ToolExecutor for Executor {
                         invocation.progress.updated(&record).await;
                     }
                     tokio::task::yield_now().await;
+                }
+                Behavior::ManagedCancelWithLedger => {
+                    invocation.progress.control.wait_inactive().await;
+                    return Ok(ToolOutput {
+                        content: "Cancelled by user\n<sub_calls_ledger>\n1. edit src/app.rs ok\n</sub_calls_ledger>".into(),
+                        is_error: true,
+                        structured_content: Some(json!({
+                            "type": "code_exec",
+                            "cancelled": true,
+                            "touchedFiles": {
+                                "read": ["src/lib.rs"],
+                                "modified": ["src/app.rs"],
+                                "unbounded": false
+                            }
+                        })),
+                        host_data: vec![kivio_agent_sdk::model::ModelArtifact {
+                            id: Some("art-1".into()),
+                            name: "artifact.png".into(),
+                            mime_type: "image/png".into(),
+                            data_url: String::new(),
+                            size_bytes: Some(128),
+                            path: Some("artifact.png".into()),
+                        }],
+                        follow_up_messages: Vec::new(),
+                    });
                 }
                 Behavior::PanicPoll => panic!("poll panic"),
                 Behavior::PanicFactory => unreachable!(),
@@ -328,6 +357,86 @@ async fn timeout_joins_before_terminal_and_future_drop_aborts_owned_task() {
             .unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn drain_on_cancel_error_output_becomes_cancelled_and_preserves_ledger_and_metadata() {
+    let host = Arc::new(Host::default());
+    let terminal_statuses = Mutex::new(Vec::new());
+    let sink = |event: &AgentEvent<'_>| {
+        if let AgentEventKind::ToolUpdated(record) = &event.kind {
+            terminal_statuses
+                .lock()
+                .unwrap()
+                .push(record.status.clone());
+        }
+        EventDelivery::Accepted
+    };
+    let agent = AgentContext::new(host.as_ref(), &sink, handle(host.clone()));
+    let probe = Executor::new(Behavior::ManagedCancelWithLedger, None);
+    let executor: Arc<dyn ToolExecutor> = probe.clone();
+    let (context, tool, call) = inputs();
+    let mut running = Box::pin(execute_tool_call(&agent, &executor, &context, &tool, call));
+    assert!(futures::poll!(running.as_mut()).is_pending());
+    probe.entered.notified().await;
+    host.stop();
+    let result = tokio::time::timeout(Duration::from_secs(2), running)
+        .await
+        .unwrap();
+    assert_eq!(result.record.status, AgentToolStatus::Cancelled);
+    assert_eq!(
+        terminal_statuses.lock().unwrap().last(),
+        Some(&AgentToolStatus::Cancelled)
+    );
+    assert_eq!(
+        result.record.structured_content.as_ref().unwrap()["touchedFiles"]["modified"],
+        json!(["src/app.rs"])
+    );
+    assert_eq!(result.record.artifacts.len(), 1);
+    assert_eq!(
+        result.record.artifacts[0].path.as_deref(),
+        Some("artifact.png")
+    );
+    assert!(result
+        .record
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("<sub_calls_ledger>"));
+    assert!(result.content.contains("<sub_calls_ledger>"));
+    assert!(result.content.contains("1. edit src/app.rs ok"));
+}
+
+#[tokio::test]
+async fn detached_tool_progress_drops_updates_without_blocking_and_preserves_control() {
+    let host = Arc::new(Host::default());
+    let run_handle = handle(host.clone());
+    let progress = ToolProgress::detached(run_handle);
+    let (_, _, call) = inputs();
+    let record = AgentToolCall {
+        id: call.id,
+        name: call.function_name,
+        source: "native".into(),
+        server_id: None,
+        arguments: call.arguments_raw,
+        status: AgentToolStatus::Running,
+        output: None,
+        error: None,
+        duration_ms: None,
+        started_at: None,
+        completed_at: None,
+        round: 1,
+        sensitive: false,
+        artifacts: Vec::new(),
+        output_limit: None,
+        draft: None,
+        structured_content: None,
+    };
+    progress.report_output("ignored".into());
+    progress.updated(&record).await;
+    assert!(progress.control.active());
+    host.stop();
+    assert!(!progress.control.active());
 }
 
 #[tokio::test]

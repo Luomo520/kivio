@@ -101,5 +101,6 @@ pub(crate) mod tool_on_demand;
 pub(crate) mod tool_runtime;
 
 pub(crate) mod agent_preparation;
+pub(crate) mod code_exec;
 pub(crate) mod file_ledger;
 pub(crate) mod tool_filter;

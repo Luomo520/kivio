@@ -121,6 +121,7 @@ pub struct ToolExecutionContext<'a> {
     pub(crate) vault_environment: &'a [(String, String)],
     pub(crate) vault_redactions: Option<&'a crate::bots::vault::VaultRedactions>,
     pub interactive_host: bool,
+    pub allow_secret_env: bool,
     /// The model-issued tool_call id of the call currently executing. Sub-agent
     /// progress is reported back onto the parent tool card addressed by this id.
     pub tool_call_id: &'a str,
@@ -226,6 +227,45 @@ impl ApplicationToolContext<'_> {
     async fn tool_updated(&self, record: &AgentToolCall) {
         self.progress.updated(record).await;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn before_tool_call_inner(
+    host: &dyn ApplicationHost,
+    control: crate::chat::agent::control::AgentRunHandle,
+    progress: &ToolProgress,
+    dispatcher: &dyn ToolDispatcher,
+    settings: &Settings,
+    ctx: &ToolExecutionContext<'_>,
+    tool: &ChatToolDefinition,
+    call: PendingToolCall,
+    record: AgentToolCall,
+) -> Result<ToolPreparation, String> {
+    let app_ctx = ApplicationToolContext {
+        host,
+        control,
+        progress,
+    };
+    before_tool_call(&app_ctx, dispatcher, settings, ctx, tool, call, record).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn after_tool_call_inner(
+    host: &dyn ApplicationHost,
+    control: crate::chat::agent::control::AgentRunHandle,
+    progress: &ToolProgress,
+    ctx: &ToolExecutionContext<'_>,
+    tool: &ChatToolDefinition,
+    arguments: Value,
+    content: &str,
+    hook_context: Vec<String>,
+) -> Result<ToolResultUpdate, String> {
+    let app_ctx = ApplicationToolContext {
+        host,
+        control,
+        progress,
+    };
+    after_tool_call(&app_ctx, ctx, tool, arguments, content, hook_context).await
 }
 
 async fn before_tool_call(
@@ -511,7 +551,9 @@ async fn before_tool_call(
         timeout_message: format_tool_timeout_error(tool, timeout_ms, &call.arguments),
         arguments: call.arguments,
         output_limit: settings.chat_tools.max_tool_output_chars,
-        drain_on_cancel: tool.source == "mcp" || host.requires_tool_completion(),
+        drain_on_cancel: tool.source == "mcp"
+            || (tool.source == "native" && tool.name == crate::chat::code_exec::CODE_EXEC_NAME)
+            || host.requires_tool_completion(),
         feedback: hook_context,
     }))
 }
@@ -1339,7 +1381,7 @@ impl RunToolSnapshot {
             tools: tools.to_vec(),
         }
     }
-    fn context<'a>(
+    pub(crate) fn context<'a>(
         &'a self,
         ctx: &'a crate::chat::agent::execute::ToolExecutionContext,
     ) -> ToolExecutionContext<'a> {
@@ -1363,6 +1405,7 @@ impl RunToolSnapshot {
             vault_environment: &[],
             vault_redactions: None,
             interactive_host: self.interactive_host,
+            allow_secret_env: true,
         }
     }
 }
@@ -1380,6 +1423,45 @@ impl ApplicationToolExecutor {
             .find(|candidate| candidate.id == tool.key)
             .expect("registered tool has application definition")
     }
+
+    pub(crate) fn build_redactions(
+        &self,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<crate::bots::vault::VaultRedactions, String> {
+        let mut redactions =
+            crate::bots::vault::all_redactions(ctx.bot_tools.map(|scope| &scope.app))?;
+        let pw_token = self
+            .snapshot
+            .settings
+            .chat_tools
+            .playwright_extension_token
+            .trim();
+        if !pw_token.is_empty() {
+            redactions.with_extra_secret(pw_token);
+        }
+        Ok(redactions)
+    }
+
+    /// Direct inner sub-call execution for `code_exec`: bypasses `resolve_tool_call`'s
+    /// `tool://` rewrite, forces `vault_environment: &[]` and `allow_secret_env: false`,
+    /// and applies the pre-loaded `VaultRedactions` (including `playwright_extension_token`).
+    pub(crate) async fn execute_inner_subcall(
+        &self,
+        progress: &ToolProgress,
+        base_ctx: &crate::chat::agent::execute::ToolExecutionContext,
+        tool: &ChatToolDefinition,
+        arguments: Value,
+        redactions: &crate::bots::vault::VaultRedactions,
+    ) -> Result<crate::chat::agent::execute::AgentToolOutput, String> {
+        let mut ctx = self.snapshot.context(base_ctx);
+        ctx.vault_environment = &[];
+        ctx.allow_secret_env = false;
+        ctx.vault_redactions = Some(redactions);
+        self.dispatcher
+            .call(progress, &ctx, tool, arguments)
+            .await
+            .map_err(|error| redact_vault_secrets(&error, redactions))
+    }
 }
 
 impl crate::chat::agent::execute::ToolExecutor for ApplicationToolExecutor {
@@ -1388,6 +1470,34 @@ impl crate::chat::agent::execute::ToolExecutor for ApplicationToolExecutor {
         tool: &crate::chat::tools::ToolDefinition,
         mut call: PendingToolCall,
     ) -> Result<(crate::chat::tools::ToolDefinition, PendingToolCall), String> {
+        if tool.label.source == "native" && tool.label.name == crate::mcp::types::TOOL_CALL_NAME {
+            let name = call
+                .arguments
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "tool_call requires a non-empty tool `name`".to_string())?
+                .to_string();
+            let target = super::tool_on_demand::find_for_call(&self.snapshot.tools, &name)
+                .ok_or_else(|| super::tool_on_demand::unavailable(&name))?;
+            let parsed_args = match call.arguments.get("arguments") {
+                None | Some(Value::Null) => Ok(serde_json::json!({})),
+                Some(Value::Object(_)) => Ok(call.arguments["arguments"].clone()),
+                Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+                    .map_err(|error| format!("Invalid JSON arguments: {error}")),
+                Some(_) => Err("tool_call `arguments` must be a JSON object".to_string()),
+            };
+            call.function_name = if target.source == "native" {
+                name
+            } else {
+                target.openai_tool_name()
+            };
+            call.arguments_parse_error = parsed_args.as_ref().err().cloned();
+            call.arguments = parsed_args.unwrap_or(Value::Null);
+            call.arguments_raw = call.arguments.to_string();
+            return Ok((target.for_run(&self.snapshot.settings), call));
+        }
         if tool.label.source == "native" && tool.label.name == "write" {
             if let Some(name) = call
                 .arguments
@@ -1447,6 +1557,10 @@ impl crate::chat::agent::execute::ToolExecutor for ApplicationToolExecutor {
         invocation: crate::chat::agent::execute::ToolInvocation,
     ) -> ToolExecutorFuture<'static> {
         Box::pin(async move {
+            let tool = self.definition(&invocation.tool);
+            if tool.source == "native" && tool.name == crate::chat::code_exec::CODE_EXEC_NAME {
+                return crate::chat::code_exec::execute(self, invocation).await;
+            }
             let mut ctx = self.snapshot.context(&invocation.context);
             let environment = ctx
                 .bot_tools
@@ -1454,9 +1568,7 @@ impl crate::chat::agent::execute::ToolExecutor for ApplicationToolExecutor {
                 .map(|scope| crate::bots::vault::environment(&scope.app, &scope.bot_id))
                 .transpose()?
                 .unwrap_or_default();
-            let redactions =
-                crate::bots::vault::all_redactions(ctx.bot_tools.map(|scope| &scope.app))?;
-            let tool = self.definition(&invocation.tool);
+            let redactions = self.build_redactions(&ctx)?;
             if tool.source == "native" && matches!(tool.name.as_str(), "bash" | "run_command") {
                 ctx.vault_environment = &environment;
             }

@@ -1829,7 +1829,7 @@ export const Sidebar = memo(function Sidebar({
         className={`shrink-0 space-y-0.5 px-2 pb-2 ${usesNativeTitlebar ? '' : 'pt-2'}`}
         data-tauri-drag-region="false"
       >
-        <div className="flex items-center gap-1 pr-1">
+        <div className="flex items-center gap-1">
           <div className="min-w-0 flex-1">
             <NavRow
               icon={<ComposeIcon size={18} strokeWidth={1.75} />}
@@ -1856,7 +1856,7 @@ export const Sidebar = memo(function Sidebar({
           active={extensionsActive === 'tasks'}
         />
         {onOpenDevices && (
-          <div className="flex items-center gap-1 pr-1">
+          <div className={`flex items-center gap-1${unreadNotices > 0 ? ' pr-1' : ''}`}>
             <NavRow icon={<DeviceGlyph size={18} />} label={lang === 'zh' ? '多设备工作台' : 'Device workbench'}
               onClick={() => onOpenDevices()} />
             {unreadNotices > 0 && (
@@ -1914,7 +1914,7 @@ export const Sidebar = memo(function Sidebar({
 
       <div className="flex min-h-0 flex-1 flex-col" data-tauri-drag-region="false">
         {showInitialSkeleton ? (
-          <div className="space-y-1.5 px-1 py-3" aria-label={t.chatLoading} aria-busy="true">
+          <div className="space-y-1.5 px-2 py-3" aria-label={t.chatLoading} aria-busy="true">
             {[0, 1, 2, 3, 4, 5].map((i) => (
               <div key={i} className="kv-skeleton h-8 rounded-lg" />
             ))}
@@ -2086,7 +2086,7 @@ export const Sidebar = memo(function Sidebar({
                 document.body,
               )}
             {!flatView && activeTab === 'projects' && (
-            <section key="projects" className="chat-motion-tab-in group/projects px-1 pb-2 pt-1">
+            <section key="projects" className="chat-motion-tab-in group/projects pb-2 pt-1">
                 <div className="mt-1.5 space-y-1">
                   {deviceGroups('project', 'before')}
                   {visibleProjects.map((project) => {
@@ -2223,7 +2223,7 @@ export const Sidebar = memo(function Sidebar({
             )}
 
             {!flatView && activeTab === 'sets' && (
-            <section key="sets" className="chat-motion-tab-in group/sets px-1 pb-2 pt-1">
+            <section key="sets" className="chat-motion-tab-in group/sets pb-2 pt-1">
                 <div className="mt-1.5 space-y-1">
                   {deviceGroups('set', 'before')}
                   {setGroupIds.length === 0 ? (
@@ -2376,7 +2376,7 @@ export const Sidebar = memo(function Sidebar({
             )}
 
             {(flatView || activeTab === 'conversations') && (
-            <section key="conversations" className="chat-motion-tab-in group/conversations px-1 pb-5 pt-1">
+            <section key="conversations" className="chat-motion-tab-in group/conversations pb-5 pt-1">
               {sectionMenuAnchor && (
                 <ChatSectionMenu
                   anchor={sectionMenuAnchor}

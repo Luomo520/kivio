@@ -333,6 +333,7 @@ const READ_ONLY_COMMAND_EXACT = new Set([
   'scheduled_task_preview',
   'scheduled_task_webhook_status',
   'automation_list',
+  'automation_peer_bots',
   'automation_get',
   'automation_validate',
   'automation_active_run',

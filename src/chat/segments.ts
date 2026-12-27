@@ -119,6 +119,7 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   referencetovideo: 'video_gen',
   videogen: 'video_gen',
   runcode: 'bash',
+  codeexec: 'code_exec',
   toolsearch: 'tool_search',
   searchtool: 'tool_search',
   usetool: 'tool_call',
@@ -1324,6 +1325,7 @@ export type ToolGroupCategory =
   | 'globFiles'
   | 'fileWrite'
   | 'runCommand'
+  | 'codeExec'
   | 'webFetch'
   | 'webSearch'
   | 'xSearch'
@@ -1442,6 +1444,8 @@ function computeToolCategory(toolCall: ToolCallRecord): ToolGroupCategory {
     case 'edit':
     case 'edit_file':
       return 'fileWrite'
+    case 'code_exec':
+      return 'codeExec'
     case 'bash':
     case 'run_command':
     case 'bash_output':
@@ -1595,6 +1599,8 @@ function categoryFragment(category: ToolGroupCategory, count: number, fileCountK
       return fileCountKnown ? `Edit ${counted(count, 'file')}` : counted(count, 'edit')
     case 'runCommand':
       return `Run ${counted(count, 'command')}`
+    case 'codeExec':
+      return count === 1 ? 'Run code' : `Run ${count} scripts`
     case 'webFetch':
       return `Read ${counted(count, 'web page')}`
     case 'listDir':
@@ -1724,8 +1730,8 @@ function buildGroupFragments(
   if (toolSegmentCount === 0) return ['Reasoning']
   if (meaningful.length === 0) return [counted(stepCount, 'tool call')]
   const selected = [
-    ...(['fileWrite', 'runCommand'] as ToolGroupCategory[]).filter((category) => meaningful.includes(category)),
-    ...meaningful.filter((category) => category !== 'fileWrite' && category !== 'runCommand'),
+    ...(['fileWrite', 'runCommand', 'codeExec'] as ToolGroupCategory[]).filter((category) => meaningful.includes(category)),
+    ...meaningful.filter((category) => category !== 'fileWrite' && category !== 'runCommand' && category !== 'codeExec'),
   ].slice(0, 2)
   const fragments = selected.map((category) => {
     const categoryTools = tools.filter((_, index) => categories[index] === category)

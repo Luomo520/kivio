@@ -599,9 +599,13 @@ impl Backend for AppBackend {
                     })
                     .ok();
                 let readable = source.is_some();
-                let workflow_bot = !readable
-                    && active_workflow_bot_grant(app, conversation_id)
-                        .is_some_and(|stamp| Some(&stamp) == orchestration_grant.as_ref());
+                let workflow_bot_conv = (!readable)
+                    .then(|| {
+                        workflow_bot_source(app, conversation_id, orchestration_grant.as_deref())
+                    })
+                    .flatten();
+                let workflow_bot = workflow_bot_conv.is_some();
+                let service_source = source.as_ref().or(workflow_bot_conv.as_ref());
                 let can_link = writable
                     && app
                         .state::<crate::chat::orchestration_queue::OrchestrationQueue>()
@@ -623,7 +627,7 @@ impl Backend for AppBackend {
                     )
                     .filter(|_| readable),
                 )
-                .chain(services::definitions(app, source.as_ref(), writable))
+                .chain(services::definitions(app, service_source, writable))
                 .chain(peers::definitions().filter(|_| can_link))
                 .chain(readable.then(html_render::live::definition))
                 .chain(
@@ -648,10 +652,7 @@ impl Backend for AppBackend {
                             )
                         })
                         .into_iter()
-                        .flatten()
-                        .filter(|tool| {
-                            !workflow_bot || tool["name"] == crate::bots::tools::BOT_SEND_TOOL
-                        }),
+                        .flatten(),
                 )
                 .collect()
             }
@@ -781,14 +782,7 @@ impl Backend for AppBackend {
                         require_writable,
                     )
                     .or_else(|error| {
-                        if name == crate::bots::tools::BOT_SEND_TOOL
-                            && active_workflow_bot_grant(app, conversation_id)
-                                .is_some_and(|stamp| Some(stamp.as_str()) == grant)
-                        {
-                            crate::chat::storage::load_conversation(app, conversation_id)
-                        } else {
-                            Err(error)
-                        }
+                        workflow_bot_source(app, conversation_id, grant).ok_or(error)
                     })?;
                     if matches!(client, ChatMcpClient::Antigravity)
                         && source.bot_id.is_some()
@@ -1142,16 +1136,29 @@ fn active_workflow_bot_grant(app: &AppHandle, id: &str) -> Option<String> {
     }
     let conversation = crate::chat::storage::load_conversation(app, id).ok()?;
     let bot_id = conversation.bot_id.as_deref()?;
+    let bots = crate::bots::try_service(app)?;
+    let bot = bots.store.get_bot(bot_id).ok()?;
     if !conversation.archived
+        || bot.paused
         || crate::chat::orchestration::is_read_only(&conversation)
-        || !crate::bots::try_service(app)?
-            .memory_turns
-            .is_active_bot_turn(bot_id, id)
+        || !bots.memory_turns.is_active_bot_turn(bot_id, id)
     {
         return None;
     }
     let stamp = crate::chat::orchestration::credential_stamp(app, &conversation).ok()?;
     Some(format!("workflow-bot:{bot_id}:{stamp}"))
+}
+
+pub(super) fn workflow_bot_source(
+    app: &AppHandle,
+    id: &str,
+    grant: Option<&str>,
+) -> Option<crate::chat::Conversation> {
+    let expected = active_workflow_bot_grant(app, id)?;
+    if Some(expected.as_str()) != grant {
+        return None;
+    }
+    crate::chat::storage::load_conversation(app, id).ok()
 }
 
 pub(crate) async fn issue_chat_credential(

@@ -182,7 +182,6 @@
   left: 0;
   width: var(--chat-sidebar-width, 240px);
   border-right: 1px solid var(--theme-surface-border);
-  transform: translateX(-12px);
 }
 
 .chat-titlebar-panel-bg--dock {

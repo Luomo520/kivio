@@ -400,6 +400,115 @@ fn soft_error(content: String) -> McpToolCallResult {
     }
 }
 
+fn resolve_effective_orchestration_background(
+    raw_arguments: &Value,
+    parsed_background: bool,
+    is_bot_parent: bool,
+    has_project_id: bool,
+    wants_worktree: bool,
+) -> bool {
+    let background_explicit = raw_arguments
+        .get("background")
+        .or_else(|| raw_arguments.get("run_in_background"))
+        .is_some_and(|v| !v.is_null());
+    if !background_explicit && is_bot_parent && (has_project_id || wants_worktree) {
+        true
+    } else {
+        parsed_background
+    }
+}
+
+fn build_orchestration_delegate_args(
+    args: &kivio_agent_sdk::agent::subagent::SubagentTaskArgs,
+    external_runtime: Option<&str>,
+    wants_worktree: bool,
+    effective_background: bool,
+) -> Value {
+    let target_agent = external_runtime
+        .filter(|r| !r.eq_ignore_ascii_case("worktree"))
+        .unwrap_or("kivio");
+    let mut obj = serde_json::Map::new();
+    obj.insert("agent".into(), json!(target_agent));
+    obj.insert("title".into(), json!(args.description));
+    obj.insert("task".into(), json!(args.prompt));
+    obj.insert("mode".into(), json!("async"));
+    obj.insert("wake_on_completion".into(), json!(effective_background));
+    if let Some(project_id) = args
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        obj.insert("project_id".into(), json!(project_id));
+    }
+    if wants_worktree {
+        obj.insert("workspace_strategy".into(), json!({ "kind": "worktree" }));
+    }
+    Value::Object(obj)
+}
+
+async fn link_bot_item_delegation(
+    app: &crate::host::AppHandle,
+    conversation_id: &str,
+    is_bot_parent: bool,
+    item_number: Option<i64>,
+    delegation_ref: &str,
+    label: &str,
+) -> Option<Result<i64, String>> {
+    let num = item_number?;
+    if !is_bot_parent || delegation_ref.trim().is_empty() {
+        return None;
+    }
+    let res = crate::bots::tools::execute_bot_tool(
+        app,
+        conversation_id,
+        crate::bots::tools::BOT_ITEMS_TOOL,
+        &json!({
+            "action": "link",
+            "number": num,
+            "link_kind": "delegation",
+            "ref": delegation_ref,
+            "label": label,
+        }),
+    )
+    .await;
+    Some(res.map(|_| num))
+}
+
+fn truncate_settlement_summary(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(400).collect();
+    if chars.next().is_some() {
+        Some(format!("{head}…"))
+    } else {
+        Some(head)
+    }
+}
+
+fn select_orchestration_item_link_ref(receipt: &Value) -> Option<String> {
+    receipt
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            receipt
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string)
+}
+
+fn is_settled_orchestration_error_status(status: Option<&str>) -> bool {
+    status.is_some_and(|st| matches!(st, "failed" | "error" | "cancelled" | "interrupted"))
+}
+
 pub fn dispatch<'a>(ctx: SubAgentCallCtx<'a>) -> NativeToolFuture<'a> {
     Box::pin(async move {
         if let Err(err) = require_task_tool(ctx.native_ctx.run_tools) {
@@ -432,60 +541,68 @@ pub fn dispatch<'a>(ctx: SubAgentCallCtx<'a>) -> NativeToolFuture<'a> {
             Err(err) => return Ok(soft_error(err)),
         };
 
-        // Bridge explicit external CLI or worktree isolation requests to orchestration.
-        if let Some(runtime) = args.runtime.as_deref().map(str::trim).filter(|r| {
+        let parent_conv = crate::chat::repository::repository(ctx.app)
+            .get(ctx.app, root)
+            .await
+            .map_err(crate::chat::repository::repository_error)?;
+        let is_bot_parent = parent_conv
+            .bot_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+
+        // Bridge external CLI, registered project, or Git worktree requests to orchestration.
+        let external_runtime = args.runtime.as_deref().map(str::trim).filter(|r| {
             !r.is_empty() && !r.eq_ignore_ascii_case("builtin") && !r.eq_ignore_ascii_case("kivio")
-        }) {
+        });
+        let has_project_id = args
+            .project_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+        let wants_worktree =
+            args.worktree || external_runtime.is_some_and(|r| r.eq_ignore_ascii_case("worktree"));
+
+        if external_runtime.is_some() || has_project_id || wants_worktree {
             if plan_mode {
                 return Ok(soft_error(
-                    "External CLI / worktree delegation is disabled in Plan mode.".into(),
+                    "External CLI / project / worktree delegation is disabled in Plan mode.".into(),
                 ));
             }
             if depth > 0 {
                 return Ok(soft_error(
-                    "External CLI / worktree delegation (`runtime`) is only available from top-level conversations.".into(),
+                    "External CLI / project / worktree delegation is only available from top-level conversations.".into(),
                 ));
             }
             if args.session_id.is_some() {
                 return Ok(soft_error(
-                    "`session_id` resumes builtin child subagents; for external CLI threads use `kivio_thread_send` with the returned `thread_id`.".into(),
+                    "`session_id` resumes builtin child subagents; for delegated project/worktree/external CLI threads use `kivio_thread_send` with the returned `thread_id`.".into(),
                 ));
             }
-            let delegate_args = if runtime.eq_ignore_ascii_case("worktree") {
-                json!({
-                    "agent": "kivio",
-                    "title": args.description,
-                    "task": args.prompt,
-                    "mode": "async",
-                    "wake_on_completion": args.background,
-                    "workspace_strategy": { "kind": "worktree" },
-                })
-            } else {
-                json!({
-                    "agent": runtime,
-                    "title": args.description,
-                    "task": args.prompt,
-                    "mode": "async",
-                    "wake_on_completion": args.background,
-                })
-            };
-            if args.background {
-                return crate::chat::orchestration::Tool::call_native(
-                    ctx.app,
-                    ctx.native_ctx,
-                    "delegate_task",
-                    delegate_args,
-                )
-                .await;
-            }
-            let receipt_res = crate::chat::orchestration::Tool::call_native(
+            let effective_background = resolve_effective_orchestration_background(
+                ctx.arguments,
+                args.background,
+                is_bot_parent,
+                has_project_id,
+                wants_worktree,
+            );
+            let delegate_args = build_orchestration_delegate_args(
+                &args,
+                external_runtime,
+                wants_worktree,
+                effective_background,
+            );
+            let mut receipt_res = match crate::chat::orchestration::Tool::call_native(
                 ctx.app,
                 ctx.native_ctx,
                 "delegate_task",
                 delegate_args,
             )
-            .await?;
-            let receipt_val = receipt_res
+            .await
+            {
+                Ok(res) => res,
+                Err(err) if err == "cancelled" => return Err(err),
+                Err(err) => return Ok(soft_error(err)),
+            };
+            let mut receipt_val = receipt_res
                 .structured_content
                 .as_ref()
                 .and_then(|v| v.get("kivioMcpResult"))
@@ -493,11 +610,46 @@ pub fn dispatch<'a>(ctx: SubAgentCallCtx<'a>) -> NativeToolFuture<'a> {
                 .unwrap_or_else(|| {
                     serde_json::from_str(&receipt_res.content).unwrap_or(Value::Null)
                 });
-            let Some(task_id) = receipt_val
+            let task_id_opt = receipt_val
                 .get("id")
                 .and_then(Value::as_str)
-                .map(str::to_string)
-            else {
+                .map(str::to_string);
+            let link_ref_opt = select_orchestration_item_link_ref(&receipt_val);
+
+            if let Some(link_ref) = link_ref_opt.as_deref() {
+                if let Some(link_outcome) = link_bot_item_delegation(
+                    ctx.app,
+                    root,
+                    is_bot_parent,
+                    args.item_number,
+                    link_ref,
+                    &args.description,
+                )
+                .await
+                {
+                    if let Some(obj) = receipt_val.as_object_mut() {
+                        match link_outcome {
+                            Ok(num) => {
+                                obj.insert("linked_item_number".into(), json!(num));
+                            }
+                            Err(err) => {
+                                obj.insert("item_link_warning".into(), json!(err));
+                            }
+                        }
+                        if let Ok(serialized) = serde_json::to_string(&receipt_val) {
+                            receipt_res.content = serialized;
+                        }
+                        receipt_res.structured_content =
+                            Some(json!({ "kivioMcpResult": receipt_val }));
+                    }
+                }
+            }
+
+            if effective_background {
+                return Ok(receipt_res);
+            }
+
+            let Some(task_id) = task_id_opt else {
                 return Ok(receipt_res);
             };
             let thread_id = receipt_val
@@ -528,7 +680,7 @@ pub fn dispatch<'a>(ctx: SubAgentCallCtx<'a>) -> NativeToolFuture<'a> {
                                 ctx.app,
                                 ctx.native_ctx,
                                 "task_cancel",
-                                json!({ "id": task_id }),
+                                json!({ "task_id": task_id }),
                             )
                             .await;
                             return Err("cancelled".into());
@@ -544,6 +696,7 @@ pub fn dispatch<'a>(ctx: SubAgentCallCtx<'a>) -> NativeToolFuture<'a> {
             let settled_receipt = crate::chat::orchestration::receipt_with_app(ctx.app, entry)?;
             let summary = settled_receipt
                 .get("result")
+                .or_else(|| settled_receipt.get("response"))
                 .or_else(|| settled_receipt.get("output"))
                 .map(|v| match v {
                     Value::String(s) => s.clone(),
@@ -551,10 +704,9 @@ pub fn dispatch<'a>(ctx: SubAgentCallCtx<'a>) -> NativeToolFuture<'a> {
                 })
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| settled_receipt.to_string());
-            let is_err = settled_receipt
-                .get("status")
-                .and_then(Value::as_str)
-                .is_some_and(|st| matches!(st, "failed" | "error" | "cancelled"));
+            let is_err = is_settled_orchestration_error_status(
+                settled_receipt.get("status").and_then(Value::as_str),
+            );
             return Ok(McpToolCallResult {
                 content: format!(
                     "<task_result session_id=\"{thread_id}\">\n{summary}\n</task_result>"
@@ -565,10 +717,6 @@ pub fn dispatch<'a>(ctx: SubAgentCallCtx<'a>) -> NativeToolFuture<'a> {
             });
         }
 
-        let parent_conv = crate::chat::repository::repository(ctx.app)
-            .get(ctx.app, root)
-            .await
-            .map_err(crate::chat::repository::repository_error)?;
         let cwd = crate::chat::storage::resolve_conversation_working_directory(
             ctx.app,
             &parent_conv,
@@ -730,6 +878,16 @@ pub fn dispatch<'a>(ctx: SubAgentCallCtx<'a>) -> NativeToolFuture<'a> {
             },
         };
 
+        let item_link_outcome = link_bot_item_delegation(
+            ctx.app,
+            root,
+            is_bot_parent,
+            args.item_number,
+            &session_id,
+            &args.description,
+        )
+        .await;
+
         if run_background {
             let reservation = ctx.state.chat_runtime().active_send_reservation(root);
             let (job_id, mut job_cancel) = ctx.state.sub_agents.jobs.register(
@@ -742,6 +900,7 @@ pub fn dispatch<'a>(ctx: SubAgentCallCtx<'a>) -> NativeToolFuture<'a> {
             let app = ctx.app.clone();
             let root_owned = root.clone();
             let job_id_owned = job_id.clone();
+            let session_id_for_settle = session_id.clone();
             crate::host::async_runtime::spawn(async move {
                 let state = app.state::<crate::state::AppState>();
                 let Some(_permit) = state
@@ -754,23 +913,57 @@ pub fn dispatch<'a>(ctx: SubAgentCallCtx<'a>) -> NativeToolFuture<'a> {
                         .sub_agents
                         .jobs
                         .settle(&job_id_owned, Err("cancelled".into()));
+                    if is_bot_parent {
+                        crate::bots::items::on_delegation_settled(
+                            &app,
+                            &session_id_for_settle,
+                            "cancelled",
+                            Some("Subagent cancelled before starting."),
+                        );
+                    }
                     return;
                 };
                 let outcome = run_child_session(&app, spec, child_conv, Some(job_cancel)).await;
-                let settled = match outcome {
+                let (settle_status, settle_summary, settled) = match outcome {
                     Ok(out) => match out.status {
                         SubagentOutcomeStatus::Failed(err) => {
-                            Err(if out.content.trim().is_empty() {
+                            let text = if out.content.trim().is_empty() {
                                 err
                             } else {
                                 format!("{}\n\n[Subagent error: {err}]", out.content)
-                            })
+                            };
+                            ("failed", truncate_settlement_summary(&text), Err(text))
                         }
-                        _ => Ok(out.content),
+                        SubagentOutcomeStatus::Cancelled => (
+                            "cancelled",
+                            truncate_settlement_summary(&out.content),
+                            Ok(out.content),
+                        ),
+                        SubagentOutcomeStatus::Completed
+                        | SubagentOutcomeStatus::MaxStepsReached => (
+                            "completed",
+                            truncate_settlement_summary(&out.content),
+                            Ok(out.content),
+                        ),
                     },
-                    Err(err) => Err(err),
+                    Err(err) => {
+                        let status = if err == "cancelled" {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        };
+                        (status, truncate_settlement_summary(&err), Err(err))
+                    }
                 };
                 state.sub_agents.jobs.settle(&job_id_owned, settled);
+                if is_bot_parent {
+                    crate::bots::items::on_delegation_settled(
+                        &app,
+                        &session_id_for_settle,
+                        settle_status,
+                        settle_summary.as_deref(),
+                    );
+                }
                 let revision = crate::chat::storage::conversation_file_path(&app, &root_owned)
                     .ok()
                     .and_then(|path| {
@@ -809,13 +1002,23 @@ pub fn dispatch<'a>(ctx: SubAgentCallCtx<'a>) -> NativeToolFuture<'a> {
                     }
                 }
             });
-            return Ok(McpToolCallResult {
-                content: format!(
-                    "Background subagent `{}` launched ({}).\n\
+            let mut content = format!(
+                "Background subagent `{}` launched ({}).\n\
 task_id: {session_id}\n\
 The result will be delivered automatically when complete — continue independent work or end your turn without polling.",
-                    definition.name, args.description
-                ),
+                definition.name, args.description
+            );
+            match item_link_outcome {
+                Some(Ok(num)) => {
+                    content.push_str(&format!("\nlinked_item: #{num}"));
+                }
+                Some(Err(err)) => {
+                    content.push_str(&format!("\n[item_link_warning: {err}]"));
+                }
+                None => {}
+            }
+            return Ok(McpToolCallResult {
+                content,
                 structured_content: Some(structured),
                 ..Default::default()
             });
@@ -937,5 +1140,72 @@ mod tests {
         assert!(props.contains_key("prompt"));
         assert!(props.contains_key("session_id"));
         assert!(props.contains_key("background"));
+        assert!(props.contains_key("project_id"));
+        assert!(props.contains_key("worktree"));
+        assert!(props.contains_key("item_number"));
+    }
+
+    #[test]
+    fn bot_project_or_worktree_task_defaults_to_background_unless_explicitly_false() {
+        let omitted = json!({ "prompt": "Fix bug", "project_id": "proj_1", "worktree": true });
+        assert!(resolve_effective_orchestration_background(
+            &omitted, false, true, true, true
+        ));
+        assert!(!resolve_effective_orchestration_background(
+            &omitted, false, false, true, true
+        ));
+
+        let explicit_false = json!({
+            "prompt": "Fix bug",
+            "project_id": "proj_1",
+            "worktree": true,
+            "background": false
+        });
+        assert!(!resolve_effective_orchestration_background(
+            &explicit_false,
+            false,
+            true,
+            true,
+            true
+        ));
+
+        let parsed = parse_task_arguments(&omitted, "general").unwrap();
+        let delegate_args = build_orchestration_delegate_args(&parsed, None, true, true);
+        assert_eq!(delegate_args["agent"], "kivio");
+        assert_eq!(delegate_args["project_id"], "proj_1");
+        assert_eq!(delegate_args["workspace_strategy"]["kind"], "worktree");
+        assert_eq!(delegate_args["mode"], "async");
+        assert_eq!(delegate_args["wake_on_completion"], true);
+
+        let cli_args = build_orchestration_delegate_args(&parsed, Some("codex"), false, true);
+        assert_eq!(cli_args["agent"], "codex");
+        assert_eq!(cli_args["project_id"], "proj_1");
+        assert!(cli_args.get("workspace_strategy").is_none());
+    }
+
+    #[test]
+    fn orchestration_link_ref_prefers_thread_id_and_interrupted_counts_as_error() {
+        assert_eq!(
+            select_orchestration_item_link_ref(&json!({
+                "id": "msg_1",
+                "thread_id": "conv_child_1"
+            }))
+            .as_deref(),
+            Some("conv_child_1")
+        );
+        assert_eq!(
+            select_orchestration_item_link_ref(&json!({
+                "id": "msg_1"
+            }))
+            .as_deref(),
+            Some("msg_1")
+        );
+
+        assert!(is_settled_orchestration_error_status(Some("failed")));
+        assert!(is_settled_orchestration_error_status(Some("error")));
+        assert!(is_settled_orchestration_error_status(Some("cancelled")));
+        assert!(is_settled_orchestration_error_status(Some("interrupted")));
+        assert!(!is_settled_orchestration_error_status(Some("completed")));
+        assert!(!is_settled_orchestration_error_status(None));
     }
 }

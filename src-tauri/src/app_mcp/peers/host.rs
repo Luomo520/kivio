@@ -219,10 +219,72 @@ impl Phase {
     }
 }
 
+#[derive(Clone)]
+enum RemoteAutomationBotState {
+    Running,
+    Completed(kivio_work::automation::NodeOutput),
+    Failed(String),
+    Cancelled,
+}
+
+struct RemoteAutomationBotJob {
+    job_id: String,
+    link_id: Uuid,
+    remote_automation_id: String,
+    node_id: String,
+    bot_id: String,
+    cancelled: Arc<AtomicBool>,
+    state_rx: watch::Receiver<RemoteAutomationBotState>,
+    state_tx: watch::Sender<RemoteAutomationBotState>,
+    finished_at: Mutex<Option<Instant>>,
+}
+
+impl RemoteAutomationBotJob {
+    fn to_response_json(&self) -> Value {
+        match self.state_rx.borrow().clone() {
+            RemoteAutomationBotState::Running => {
+                json!({ "status": "running", "jobId": self.job_id })
+            }
+            RemoteAutomationBotState::Completed(output) => {
+                json!({ "status": "completed", "jobId": self.job_id, "output": output })
+            }
+            RemoteAutomationBotState::Failed(error) => {
+                json!({ "status": "failed", "jobId": self.job_id, "error": error })
+            }
+            RemoteAutomationBotState::Cancelled => {
+                json!({ "status": "cancelled", "jobId": self.job_id, "error": "cancelled" })
+            }
+        }
+    }
+
+    async fn wait_for_terminal(&self, wait: Duration, mut revocation_rx: watch::Receiver<bool>) {
+        if !matches!(*self.state_rx.borrow(), RemoteAutomationBotState::Running) {
+            return;
+        }
+        let mut rx = self.state_rx.clone();
+        let wait_fut = async move {
+            loop {
+                if !matches!(*rx.borrow_and_update(), RemoteAutomationBotState::Running) {
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            _ = wait_fut => {}
+            _ = tokio::time::sleep(wait) => {}
+            _ = revocation_rx.changed() => {}
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::app_mcp) struct Host {
     links: Mutex<HashMap<Uuid, Arc<Link>>>,
     persistent_jobs: Mutex<HashMap<Uuid, Arc<PersistentJobBucket>>>,
+    automation_bot_jobs: Mutex<HashMap<String, Arc<RemoteAutomationBotJob>>>,
     event_hub: PeerThreadEventHub,
 }
 
@@ -266,6 +328,10 @@ impl Host {
             link.mark_revoked();
         }
         self.persistent_jobs.lock().clear();
+        for (_, job) in self.automation_bot_jobs.lock().drain() {
+            job.cancelled.store(true, Ordering::Release);
+            let _ = job.state_tx.send(RemoteAutomationBotState::Cancelled);
+        }
     }
 
     #[allow(dead_code)]
@@ -599,6 +665,11 @@ impl Host {
         if let Action::Bot { request } = action {
             return crate::bots::remote::receive(app, &admitted, request).await;
         }
+        if let Action::AutomationBot { request } = action {
+            return self
+                .handle_automation_bot_action(app, &admitted, request)
+                .await;
+        }
         let anchor = resolve_persistent_anchor(app, &admitted)?;
         let bucket = {
             let mut guard = self.persistent_jobs.lock();
@@ -638,6 +709,220 @@ impl Host {
             auto_approve,
         )
         .await
+    }
+
+    async fn handle_automation_bot_action(
+        &self,
+        app: &AppHandle,
+        admitted: &AuthenticatedIncomingLink,
+        request: AutomationBotOp,
+    ) -> Result<Value, String> {
+        if !admitted.effective_access.can_write()
+            || admitted.link_access != PeerAccessLevel::FullAccess
+            || admitted.repeatable_task.is_some()
+            || admitted.anchor_thread_id.is_some()
+            || admitted.peer_environment_id.is_none()
+        {
+            return Err(
+                "Cross-device automation Bot execution requires an unrestricted Full Access host link"
+                    .into(),
+            );
+        }
+        let svc = ensure_service(app)?;
+        if !svc.store().is_incoming_active(admitted.link_id) {
+            return Err("Link revoked".into());
+        }
+
+        match request {
+            AutomationBotOp::Start {
+                request_id,
+                automation_id,
+                automation_name,
+                run_id,
+                node_id,
+                bot_id,
+                mode,
+                prompt,
+                subject,
+                new_topic,
+                silence_on_no_update,
+                output_format,
+                output_schema,
+            } => {
+                let req_trimmed = request_id.trim();
+                let bot_trimmed = bot_id.trim();
+                let mode_trimmed = match mode.trim() {
+                    "" => "inline",
+                    other => other,
+                };
+                if req_trimmed.is_empty()
+                    || req_trimmed.len() > 128
+                    || bot_trimmed.is_empty()
+                    || bot_trimmed.len() > 256
+                    || (mode_trimmed != "inline" && mode_trimmed != "handoff")
+                    || prompt.trim().is_empty()
+                    || prompt.len() > 64 * 1024
+                {
+                    return Err("Invalid cross-device automation Bot request".into());
+                }
+
+                let job_id =
+                    crate::bots::remote::digest(&[&admitted.link_id.to_string(), req_trimmed]);
+                let existing = {
+                    let mut guard = self.automation_bot_jobs.lock();
+                    let now = Instant::now();
+                    guard.retain(|_, job| {
+                        job.finished_at.lock().is_none_or(|done| {
+                            now.saturating_duration_since(done) < Duration::from_secs(7200)
+                        })
+                    });
+                    if guard.len() >= 256 {
+                        let finished_keys: Vec<String> = guard
+                            .iter()
+                            .filter(|(_, job)| job.finished_at.lock().is_some())
+                            .take(64)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for k in finished_keys {
+                            guard.remove(&k);
+                        }
+                    }
+                    guard.get(&job_id).cloned()
+                };
+
+                if let Some(job) = existing {
+                    if job.link_id != admitted.link_id {
+                        return Err("Cross-device job belongs to another link".into());
+                    }
+                    job.wait_for_terminal(Duration::from_secs(2), admitted.revocation_rx.clone())
+                        .await;
+                    return Ok(job.to_response_json());
+                }
+
+                let safe_auto: String = automation_id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .take(36)
+                    .collect();
+                let safe_node: String = node_id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .take(36)
+                    .collect();
+                let remote_automation_id = format!("peer_{}_{}", &job_id[..12], safe_auto);
+                let effective_node_id = if safe_node.is_empty() {
+                    "step".to_string()
+                } else {
+                    safe_node
+                };
+                let peer_label = admitted.peer_label.trim();
+                let auto_title = match (peer_label.is_empty(), automation_name.trim().is_empty()) {
+                    (false, false) => format!("{peer_label} · {}", automation_name.trim()),
+                    (false, true) => peer_label.to_string(),
+                    (true, false) => automation_name.trim().to_string(),
+                    (true, true) => "跨设备自动化".to_string(),
+                };
+
+                let (state_tx, state_rx) = watch::channel(RemoteAutomationBotState::Running);
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let job = Arc::new(RemoteAutomationBotJob {
+                    job_id: job_id.clone(),
+                    link_id: admitted.link_id,
+                    remote_automation_id: remote_automation_id.clone(),
+                    node_id: effective_node_id.clone(),
+                    bot_id: bot_trimmed.to_string(),
+                    cancelled: cancelled.clone(),
+                    state_rx,
+                    state_tx,
+                    finished_at: Mutex::new(None),
+                });
+                self.automation_bot_jobs
+                    .lock()
+                    .insert(job_id.clone(), job.clone());
+
+                let app_run = app.clone();
+                let job_run = job.clone();
+                let req = kivio_work::automation::BotNodeRequest {
+                    automation_id: remote_automation_id,
+                    automation_name: auto_title,
+                    run_id: if run_id.trim().is_empty() {
+                        job_id.clone()
+                    } else {
+                        run_id
+                    },
+                    node_id: effective_node_id,
+                    bot_id: bot_trimmed.to_string(),
+                    environment_id: None,
+                    mode: mode_trimmed.to_string(),
+                    prompt,
+                    subject,
+                    new_topic,
+                    silence_on_no_update,
+                    output_format,
+                    output_schema,
+                };
+                crate::host::async_runtime::spawn(async move {
+                    let outcome =
+                        crate::automation::run_peer_bot_node(&app_run, req, cancelled).await;
+                    *job_run.finished_at.lock() = Some(Instant::now());
+                    let next_state = match outcome {
+                        Ok(output) => RemoteAutomationBotState::Completed(output),
+                        Err(err) if err == "cancelled" => RemoteAutomationBotState::Cancelled,
+                        Err(err) => RemoteAutomationBotState::Failed(err),
+                    };
+                    let _ = job_run.state_tx.send(next_state);
+                });
+
+                // Fast-path up to 8s so quick steps & handoffs complete in one round-trip,
+                // while longer tasks fall back cleanly to 15-20s long-polling over tunnels.
+                job.wait_for_terminal(Duration::from_secs(8), admitted.revocation_rx.clone())
+                    .await;
+                Ok(job.to_response_json())
+            }
+            AutomationBotOp::Poll { job_id, wait_ms } => {
+                let job = self
+                    .automation_bot_jobs
+                    .lock()
+                    .get(job_id.trim())
+                    .cloned()
+                    .filter(|j| j.link_id == admitted.link_id)
+                    .ok_or_else(|| {
+                        "Cross-device automation Bot job not found or expired".to_string()
+                    })?;
+                let bounded_ms = if wait_ms == 0 {
+                    10_000
+                } else {
+                    wait_ms.clamp(100, 20_000)
+                };
+                job.wait_for_terminal(
+                    Duration::from_millis(bounded_ms),
+                    admitted.revocation_rx.clone(),
+                )
+                .await;
+                Ok(job.to_response_json())
+            }
+            AutomationBotOp::Cancel { job_id } => {
+                let Some(job) = self
+                    .automation_bot_jobs
+                    .lock()
+                    .get(job_id.trim())
+                    .cloned()
+                    .filter(|j| j.link_id == admitted.link_id)
+                else {
+                    return Ok(json!({ "status": "cancelled", "jobId": job_id }));
+                };
+                job.cancelled.store(true, Ordering::Release);
+                *job.finished_at.lock() = Some(Instant::now());
+                let _ = job.state_tx.send(RemoteAutomationBotState::Cancelled);
+                crate::automation::cancel_peer_bot_node(
+                    app,
+                    &job.remote_automation_id,
+                    &job.node_id,
+                    &job.bot_id,
+                );
+                Ok(json!({ "status": "cancelled", "jobId": job.job_id }))
+            }
+        }
     }
 }
 
@@ -681,9 +966,11 @@ where
     F: Fn() -> Result<(), String>,
 {
     match action {
-        Action::Pair { .. } | Action::Ping | Action::Unlink | Action::Bot { .. } => {
-            Err("Unsupported action in task dispatcher".into())
-        }
+        Action::Pair { .. }
+        | Action::Ping
+        | Action::Unlink
+        | Action::Bot { .. }
+        | Action::AutomationBot { .. } => Err("Unsupported action in task dispatcher".into()),
         Action::Catalog { name, arguments } => match anchor {
             Anchor::Conversation {
                 app, thread, grant, ..

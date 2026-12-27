@@ -19,6 +19,7 @@ pub use kivio_work::automation::{interpolate, state, types, validate};
 pub use types::{Automation, AutomationMeta, SCHEMA_VERSION};
 pub use workspace::{parse_bot_conversation_id, workspace_for_conversation};
 
+pub(crate) use application::{cancel_peer_bot_node, run_peer_bot_node};
 pub(crate) use runner::{cancel_all as cancel_all_runs, wait_all_finished as wait_runs_finished};
 pub(crate) use schedule::spawn as spawn_scheduler;
 pub(crate) use state::AutomationRunState;

@@ -547,6 +547,7 @@ pub fn templates_list_json() -> Value {
                 "name": tpl.name,
                 "line": tpl.line,
                 "purpose": tpl.purpose,
+                "boundaries": tpl.boundaries,
                 "skills": tpl.skills.into_iter().map(|s| json!({
                     "id": s.id,
                     "name": s.name,

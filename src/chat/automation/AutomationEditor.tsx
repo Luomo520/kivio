@@ -47,7 +47,9 @@ import { Button, IconButton } from '../../components/Button'
 import { Toggle } from '../../settings/public/controls'
 import { useT, useLang } from '../../components/i18n'
 import { useDocumentDark } from '../../theme/useDocumentDark'
+import { portableBotAvatar } from '../../api/botContracts'
 import { getBotsSnapshotSync } from '../public/bots'
+import { useAutomationBotDirectory } from './useAutomationBotDirectory'
 import { WorkflowWorkbench } from './WorkflowWorkbench'
 import { localizeValidationIssue, mergeValidationIssues, workflowIssues } from './workflowData'
 import { ValidationContext } from './nodes/chrome'
@@ -319,6 +321,7 @@ function EditorInner({
   const english = lang === 'en'
   const say = (zh: string, en: string) => (english ? en : zh)
   const lifecycleLabels = draftLifecycleLabels(lang)
+  const { localBots, remoteGroups } = useAutomationBotDirectory({ active: true })
   const [nodes, setNodes] = useNodesState<AutomationRfNode>(toRfNodes(automation.nodes))
   const [edges, setEdges, onEdgesChange] = useEdgesState(toRfEdges(automation))
   const [selectedId, setSelectedId] = useState<string | null>(
@@ -658,11 +661,19 @@ function EditorInner({
   ): FlowNodeModel['data'] => {
     const base = entry.defaultData(t)
     if (entry.type !== 'action.bot') return base
-    const bots = getBotsSnapshotSync().bots
+    const allBots = [
+      ...localBots,
+      ...remoteGroups.filter((g) => g.reachable).flatMap((g) => g.bots),
+    ]
+    const fallbackLocal = getBotsSnapshotSync().bots
     const upstreamBotId = upstreamNode?.type === 'action.bot' ? upstreamNode.data.bot?.botId : undefined
-    const picked = (upstreamBotId ? bots.find((b) => b.id !== upstreamBotId && !b.paused) : undefined)
-      ?? bots.find((b) => !b.paused)
-      ?? bots[0]
+    const upstreamEnvId = upstreamNode?.type === 'action.bot' ? (upstreamNode.data.bot?.environmentId ?? '') : ''
+    const isSameUpstream = (b: { id: string; isRemote?: boolean; environmentId?: string }) =>
+      Boolean(upstreamBotId) && b.id === upstreamBotId && (b.isRemote ? (b.environmentId ?? '') : '') === upstreamEnvId
+    const picked = (upstreamBotId ? allBots.find((b) => !isSameUpstream(b) && !b.paused) : undefined)
+      ?? allBots.find((b) => !b.paused)
+      ?? allBots[0]
+    const fallback = !picked ? (fallbackLocal.find((b) => !b.paused) ?? fallbackLocal[0]) : undefined
     const defaultPrompt = !upstreamNode || isTriggerType(upstreamNode.type)
       ? ''
       : upstreamNode.type === 'action.bot'
@@ -670,18 +681,40 @@ function EditorInner({
             ? 'Continue based on the upstream Bot output:\n\n{{output}}'
             : '请基于上一位数字员工的处理结果继续推进：\n\n{{output}}')
         : '{{output}}'
+    if (picked) {
+      return {
+        ...base,
+        label: picked.name,
+        bot: {
+          botId: picked.id,
+          ...(picked.isRemote
+            ? {
+                environmentId: picked.environmentId,
+                environmentLabel: picked.environmentLabel,
+                botName: picked.name,
+                botAvatar: portableBotAvatar(picked.avatar),
+                botColor: picked.color,
+              }
+            : {}),
+          mode: 'inline',
+          prompt: defaultPrompt,
+          subject: '',
+          newTopic: false,
+        },
+      }
+    }
     return {
       ...base,
-      label: picked?.name ?? base.label,
+      label: fallback?.name ?? base.label,
       bot: {
-        botId: picked?.id ?? '',
+        botId: fallback?.id ?? '',
         mode: 'inline',
         prompt: defaultPrompt,
         subject: '',
         newTopic: false,
       },
     }
-  }, [english, t])
+  }, [english, localBots, remoteGroups, t])
 
   const attachDefaultAgentSlots = useCallback((agentNode: FlowNodeModel) => {
     if (agentNode.type !== 'action.agent') return { slotNodes: [] as AutomationRfNode[], slotEdges: [] as Edge[] }

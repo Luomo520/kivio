@@ -41,6 +41,9 @@ use crate::state::AppState;
 #[path = "compaction_live_tests.rs"]
 mod compaction_live_tests;
 
+#[path = "code_exec_loop_tests.rs"]
+mod code_exec_loop_tests;
+
 #[path = "on_demand_tests.rs"]
 mod on_demand_tests;
 
@@ -7460,6 +7463,17 @@ impl AgentRunControl for TestHost {
             InputKind::FollowUp => self.take_follow_up_messages("conversation"),
         }
     }
+    fn has_pending(&self, kind: InputKind) -> bool {
+        let queue = match kind {
+            InputKind::Steer => &self.steering,
+            InputKind::FollowUp => &self.follow_up,
+        };
+        queue
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .front()
+            .is_some_and(|batch| !batch.is_empty())
+    }
     fn wait_inactive(&self) -> crate::chat::agent::host::AgentHostFuture<'_, ()> {
         self.wait_for_generation_inactive("conversation", 1)
     }
@@ -7476,6 +7490,9 @@ impl AgentRunControl for HookedHost {
     }
     fn take(&self, kind: InputKind) -> Vec<SteeringMessage> {
         self.inner.take(kind)
+    }
+    fn has_pending(&self, kind: InputKind) -> bool {
+        self.inner.has_pending(kind)
     }
     fn wait_inactive(&self) -> crate::chat::agent::host::AgentHostFuture<'_, ()> {
         self.inner.wait_inactive()
@@ -7693,6 +7710,7 @@ impl<'a> ToolRoundContext<'a> {
             vault_environment: &[],
             vault_redactions: None,
             interactive_host: self.interactive_host,
+            allow_secret_env: true,
         }
     }
 }

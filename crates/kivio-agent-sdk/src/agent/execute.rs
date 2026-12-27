@@ -39,6 +39,12 @@ pub struct ToolProgress {
     updates: tokio::sync::mpsc::Sender<ToolUpdate>,
 }
 impl ToolProgress {
+    /// Progress sink that retains run control without publishing updates to a parent tool card.
+    pub fn detached(control: AgentRunHandle) -> Self {
+        let (updates, _) = tokio::sync::mpsc::channel(1);
+        Self { control, updates }
+    }
+
     /// Publish a transient preview without blocking protocol deadlines on a slow tool card.
     pub fn report_output(&self, output: String) {
         let _ = self.updates.try_send(ToolUpdate::Output(output));
@@ -443,7 +449,11 @@ async fn execute_resolved_tool_call(
             record.structured_content = output.structured_content;
             follow_ups = output.follow_up_messages;
             if output.is_error {
-                record.status = AgentToolStatus::Error;
+                record.status = if prepared.drain_on_cancel && !host.control.active() {
+                    AgentToolStatus::Cancelled
+                } else {
+                    AgentToolStatus::Error
+                };
                 record.error = Some(truncate_chars(&output.content, 1000));
             } else {
                 record.status = AgentToolStatus::Success;
@@ -453,7 +463,11 @@ async fn execute_resolved_tool_call(
             limit_tool_text_for_model(&output.content, prepared.output_limit)
         }
         Ok(Ok(Err(error))) => {
-            record.status = AgentToolStatus::Error;
+            record.status = if prepared.drain_on_cancel && !host.control.active() {
+                AgentToolStatus::Cancelled
+            } else {
+                AgentToolStatus::Error
+            };
             record.error = Some(error.clone());
             limit_tool_text_for_model(&error, prepared.output_limit)
         }

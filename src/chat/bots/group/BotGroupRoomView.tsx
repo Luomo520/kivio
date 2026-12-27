@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent,
   type ReactNode,
 } from 'react'
@@ -31,6 +32,13 @@ import {
   Users,
   X,
 } from 'lucide-react'
+import {
+  environmentReadScope,
+  environmentView,
+  subscribeEnvironmentView,
+  subscribeReadScope,
+} from '../../../api/environmentView'
+import { isRemoteWebSession } from '../../../api/remoteBridge'
 import { api, isTauriRuntime } from '../../../api/tauri'
 import type {
   BotGroupMessage,
@@ -43,10 +51,21 @@ import { Button, IconButton } from '../../../components/Button'
 import { notifyError } from '../../../components/appNoticeStore'
 import { confirmDialog } from '../../../components/dialogQueue'
 import type { Lang } from '../../../components/i18n'
+import { resolveSignedEnvironmentAssetUrl } from '../../../environment-runtime/public/index'
 import { copyToClipboard } from '../../../utils/clipboard'
+import { htmlRenderReferenceFromToolCall, isPresentationToolCall } from '../../artifactPresentation'
 import { ChatMarkdown } from '../../ChatMarkdown'
 import { ChatTitlebarActions } from '../../ChatTitlebarActions'
+import {
+  draftKey,
+  getComposerDraft,
+  setComposerDraft,
+  subscribeComposerDraft,
+} from '../../composerDraft'
+import { HtmlFrame, TimelineHtmlPage } from '../../markdown/HtmlFrame'
 import { PendingInteractionSlot } from '../../PendingInteractionSlot'
+import { ToolCallBlock } from '../../ToolCallBlock'
+import { ToolCallErrorBoundary } from '../../ToolCallErrorBoundary'
 import { botGroupHash, getRouteBotGroup, setHash } from '../../chatRoutes'
 import { MarkdownStreamingContext } from '../../markdown/markdownStreaming'
 import {
@@ -55,10 +74,11 @@ import {
   usesNativeTitlebar,
 } from '../../platform'
 import type { ConversationSelectionScope } from '../../Sidebar'
-import type { ConversationListItem, ConversationSearchHit } from '../../types'
+import type { ConversationListItem, ConversationSearchHit, ToolCallRecord } from '../../types'
 import { BotAvatar } from '../BotAvatar'
 import {
   botErrorMessage,
+  isPendingBotsSnapshot,
   refreshBotsSnapshot,
   resolveBotInkColor,
   useBotsSnapshot,
@@ -70,12 +90,14 @@ import {
   computeGroupDraftAudience,
   detectActiveMentionQuery,
   prefixDraftWithMention,
+  scanGroupMentions,
   type GroupDraftAudience,
   type GroupMemberOption,
 } from './groupMentions'
 import {
   useBotGroupSeatLive,
   type BotGroupSeatLiveProjection,
+  type SettledGroupTurnDetails,
 } from './useBotGroupSeatLive'
 import './botGroupRoom.css'
 
@@ -105,59 +127,35 @@ function generateGroupMessageId(): string {
   return `bgm_${rand}`
 }
 
-/** Highlights `@MemberName` and `@全体成员` / `@everyone` inline inside the user's own chat bubble. */
+/**
+ * Highlights `@MemberName`, `@slug`, and `@全体成员` / `@everyone` inline inside the user's bubble
+ * by reusing the single lexical scanner `scanGroupMentions` from `groupMentions.ts` so emails,
+ * quoted text, code spans, and file paths are never falsely highlighted.
+ */
 function renderUserTextWithMentions(
   text: string,
   members: readonly GroupMemberOption[],
   botById: ReadonlyMap<string, BotSummary>,
 ): ReactNode {
   if (!text.includes('@') && !text.includes('＠')) return text
-  const tokens: Array<{ token: string; lower: string; bot?: BotSummary }> = [
-    { token: '全体成员', lower: '全体成员' },
-    { token: '所有人', lower: '所有人' },
-    { token: 'everyone', lower: 'everyone' },
-  ]
-  for (const m of members) {
-    if (m.name.trim()) {
-      tokens.push({
-        token: m.name.trim(),
-        lower: m.name.trim().toLowerCase(),
-        bot: botById.get(m.botId),
-      })
-    }
-  }
-  tokens.sort((a, b) => b.token.length - a.token.length)
+  const spans = scanGroupMentions(text, members).filter(
+    (s) => s.kind === 'member' || s.kind === 'everyone',
+  )
+  if (spans.length === 0) return text
 
-  const lower = text.toLowerCase()
   const parts: ReactNode[] = []
   let cursor = 0
-  let i = 0
-  while (i < text.length) {
-    const ch = text[i]
-    if (ch !== '@' && ch !== '＠') {
-      i += 1
-      continue
-    }
-    const after = i + 1
-    let hit: (typeof tokens)[number] | undefined
-    for (const cand of tokens) {
-      if (lower.startsWith(cand.lower, after)) {
-        hit = cand
-        break
-      }
-    }
-    if (!hit) {
-      i += 1
-      continue
-    }
-    if (i > cursor) parts.push(text.slice(cursor, i))
-    const rawMention = text.slice(i, after + hit.token.length)
+  for (const span of spans) {
+    if (span.start < cursor || span.end > text.length) continue
+    if (span.start > cursor) parts.push(text.slice(cursor, span.start))
+    const bot = span.kind === 'member' && span.botId ? botById.get(span.botId) : undefined
+    const rawMention = text.slice(span.start, span.end)
     parts.push(
-      <span key={`m-${i}`} className="kv-group-inline-mention">
-        {hit.bot && (
+      <span key={`m-${span.start}`} className="kv-group-inline-mention">
+        {bot && (
           <BotAvatar
-            avatar={hit.bot.avatar}
-            color={hit.bot.color}
+            avatar={bot.avatar}
+            color={bot.color}
             size={13}
             roundedFull
           />
@@ -165,8 +163,7 @@ function renderUserTextWithMentions(
         <span>{rawMention}</span>
       </span>,
     )
-    cursor = after + hit.token.length
-    i = cursor
+    cursor = span.end
   }
   if (cursor < text.length) parts.push(text.slice(cursor))
   return parts.length > 0 ? parts : text
@@ -315,26 +312,115 @@ function GroupReplyModePicker({
   )
 }
 
+type GroupHtmlRenderRef = NonNullable<ReturnType<typeof htmlRenderReferenceFromToolCall>>
+
+function GroupTurnHtmlPageFrame({
+  conversationId,
+  reference,
+  zh,
+  onSendPrompt,
+}: {
+  conversationId: string
+  reference: GroupHtmlRenderRef
+  zh: boolean
+  onSendPrompt?: (prompt: string) => void
+}) {
+  const remoteWeb = isRemoteWebSession()
+  const env = useSyncExternalStore(subscribeEnvironmentView, environmentView, environmentView)
+  const canOpenLocalBrowser = env.primaryLocal && !remoteWeb
+  const [src, setSrc] = useState<string | null>(() =>
+    api.htmlRenderUrl ? api.htmlRenderUrl(conversationId, reference.attachmentId) : null,
+  )
+  useEffect(() => {
+    if (src !== '') return
+    let active = true
+    void resolveSignedEnvironmentAssetUrl(`render/${conversationId}/${reference.attachmentId}`, {
+      protocol: 'kivio-preview',
+    })
+      .then((url) => {
+        if (active) setSrc(url || null)
+      })
+      .catch(() => {
+        if (active) setSrc(null)
+      })
+    return () => {
+      active = false
+    }
+  }, [conversationId, reference.attachmentId, src])
+
+  if (src === '') {
+    return <div aria-busy="true" style={{ height: reference.height }} />
+  }
+  if (!src) {
+    return (
+      <div role="status" className="my-2 text-[12.5px] text-[var(--text-muted)]">
+        {zh ? '页面预览暂不可用' : 'Page preview unavailable'}
+      </div>
+    )
+  }
+  const handleOpenInBrowser = canOpenLocalBrowser
+    ? (themeCss: string) =>
+        void api.openHtmlRender(conversationId, reference.attachmentId, themeCss).catch((err) => {
+          notifyError(botErrorMessage(err))
+        })
+    : remoteWeb
+      ? () => {
+          window.open(src, '_blank', 'noopener,noreferrer')
+        }
+      : undefined
+  return (
+    <TimelineHtmlPage key={src} sizeKey={src} initialHeight={reference.height}>
+      <HtmlFrame
+        published
+        src={src}
+        title={reference.title}
+        initialHeight={reference.height}
+        onSendPrompt={onSendPrompt}
+        onOpenInBrowser={handleOpenInBrowser}
+        fallback={
+          <div role="status" className="my-2 text-[12.5px] text-[var(--text-muted)]">
+            {zh ? '页面预览暂不可用' : 'Page preview unavailable'}
+          </div>
+        }
+      />
+    </TimelineHtmlPage>
+  )
+}
+
+function GroupTurnHtmlPage(props: {
+  conversationId: string
+  reference: GroupHtmlRenderRef
+  zh: boolean
+  onSendPrompt?: (prompt: string) => void
+}) {
+  const scope = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  return <GroupTurnHtmlPageFrame key={scope} {...props} />
+}
+
 /**
  * Pure chat-native Bot message row (Orca / Grok / Kivio MessageBubble style):
- * Left avatar + author header + hover actions + borderless Markdown prose.
+ * Left avatar + author header + hover actions + persisted Tool Trace / html_render + borderless Markdown prose.
  */
 function BotGroupTurnRow({
   turn,
   bot,
   live,
+  settled,
   zh,
   onStopTurn,
   onMentionReply,
   onOpenBotHome,
+  onSendHtmlPrompt,
 }: {
   turn: BotGroupTurn
   bot?: BotSummary
   live?: BotGroupSeatLiveProjection
+  settled?: SettledGroupTurnDetails
   zh: boolean
   onStopTurn: (botId: string) => void
   onMentionReply: (botName: string) => void
   onOpenBotHome?: (bot: BotSummary) => void
+  onSendHtmlPrompt?: (botName: string, prompt: string) => void
 }) {
   const [traceExpanded, setTraceExpanded] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -359,13 +445,47 @@ function BotGroupTurnRow({
 
   const displayContent =
     activeLive && activeLive.text ? activeLive.text : settledContent
-  const liveReasoning = activeLive?.reasoning ?? ''
-  const liveTools = activeLive?.tools ?? []
-  const hasTrace = liveReasoning.trim().length > 0 || liveTools.length > 0
+  const displayReasoning = isRunning
+    ? (activeLive?.reasoning ?? '')
+    : (settled?.reasoning || live?.reasoning || '')
+  const allToolRecords = useMemo<ToolCallRecord[]>(() => {
+    if (isRunning && activeLive?.tools.length) {
+      return activeLive.tools as unknown as ToolCallRecord[]
+    }
+    if (settled?.toolCalls.length) {
+      return settled.toolCalls
+    }
+    return (live?.tools ?? []) as unknown as ToolCallRecord[]
+  }, [activeLive?.tools, isRunning, live?.tools, settled?.toolCalls])
+
+  const htmlRenderRefs = useMemo(() => {
+    const refs: GroupHtmlRenderRef[] = []
+    const seen = new Set<string>()
+    for (const tc of allToolRecords) {
+      const ref = htmlRenderReferenceFromToolCall(tc)
+      if (ref && !seen.has(ref.attachmentId)) {
+        seen.add(ref.attachmentId)
+        refs.push(ref)
+      }
+    }
+    return refs
+  }, [allToolRecords])
+
+  const traceTools = useMemo(
+    () => allToolRecords.filter((tc) => !isPresentationToolCall(tc) || !htmlRenderReferenceFromToolCall(tc)),
+    [allToolRecords],
+  )
+
+  const hasTrace = displayReasoning.trim().length > 0 || traceTools.length > 0
   const durationLabel = formatDuration(turn.durationMs)
 
   if (turn.status === 'revoked') return null
-  if (turn.status === 'completed' && turn.quiet && !displayContent.trim()) {
+  if (
+    turn.status === 'completed'
+    && turn.quiet
+    && !displayContent.trim()
+    && htmlRenderRefs.length === 0
+  ) {
     return null
   }
 
@@ -491,7 +611,7 @@ function BotGroupTurnRow({
           </div>
         </div>
 
-        {/* Collapsible Thinking & Tool Steps Trace */}
+        {/* Collapsible Thinking & Tool Steps Trace (persisted across settled turns) */}
         {hasTrace && (
           <div className="mt-1">
             <button
@@ -503,11 +623,11 @@ function BotGroupTurnRow({
               <Terminal size={11.5} />
               <span>
                 {[
-                  liveReasoning.trim() ? (zh ? '思考过程' : 'Reasoning') : null,
-                  liveTools.length > 0
+                  displayReasoning.trim() ? (zh ? '思考过程' : 'Reasoning') : null,
+                  traceTools.length > 0
                     ? (zh
-                        ? `${liveTools.length} 项工具调用`
-                        : `${liveTools.length} tool call${liveTools.length > 1 ? 's' : ''}`)
+                        ? `${traceTools.length} 项工具调用`
+                        : `${traceTools.length} tool call${traceTools.length > 1 ? 's' : ''}`)
                     : null,
                 ]
                   .filter(Boolean)
@@ -516,32 +636,45 @@ function BotGroupTurnRow({
             </button>
             {traceExpanded && (
               <div className="mt-1.5 space-y-2 rounded-xl bg-[color-mix(in_srgb,var(--text)_3.5%,transparent)] px-3.5 py-2.5 text-[12px] text-[var(--text-muted)]">
-                {liveReasoning.trim().length > 0 && (
+                {displayReasoning.trim().length > 0 && (
                   <MarkdownStreamingContext.Provider value={isRunning}>
                     <ChatMarkdown
-                      content={liveReasoning}
+                      content={displayReasoning}
                       conversationId={turn.conversationId}
                       variant="reasoning"
                     />
                   </MarkdownStreamingContext.Provider>
                 )}
-                {liveTools.length > 0 && (
-                  <div className="space-y-1">
-                    {liveTools.map((tool) => (
-                      <div
-                        key={tool.id}
-                        className="flex items-center justify-between gap-2 font-mono text-[11.5px]"
-                      >
-                        <span className="truncate text-[var(--text)]">{tool.name}</span>
-                        <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
-                          {tool.status}
-                        </span>
-                      </div>
+                {traceTools.length > 0 && (
+                  <div className="space-y-1.5">
+                    {traceTools.map((tool, index) => (
+                      <ToolCallErrorBoundary key={tool.id || `${tool.name}-${index}`}>
+                        <ToolCallBlock toolCall={tool} conversationId={turn.conversationId} />
+                      </ToolCallErrorBoundary>
                     ))}
                   </div>
                 )}
               </div>
             )}
+          </div>
+        )}
+
+        {/* Inline Published HTML Render Views from Seat Session */}
+        {htmlRenderRefs.length > 0 && (
+          <div className="mt-1.5 space-y-2">
+            {htmlRenderRefs.map((ref) => (
+              <GroupTurnHtmlPage
+                key={`${turn.conversationId}:${ref.attachmentId}`}
+                conversationId={turn.conversationId}
+                reference={ref}
+                zh={zh}
+                onSendPrompt={
+                  onSendHtmlPrompt
+                    ? (prompt) => onSendHtmlPrompt(turn.botName, prompt)
+                    : undefined
+                }
+              />
+            ))}
           </div>
         )}
 
@@ -586,7 +719,9 @@ export function BotGroupRoomView({
   ) => void
 }) {
   const zh = lang === 'zh'
-  const { bots, groupRooms = [] } = useBotsSnapshot()
+  const botsSnapshot = useBotsSnapshot()
+  const { bots, groupRooms = [] } = botsSnapshot
+  const snapshotReady = !isPendingBotsSnapshot(botsSnapshot)
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots])
 
   const [route, setRoute] = useState(() => getRouteBotGroup())
@@ -596,7 +731,8 @@ export function BotGroupRoomView({
     return () => window.removeEventListener('hashchange', syncRoute)
   }, [])
 
-  const groupId = route?.groupId ?? groupRooms[0]?.id ?? ''
+  const routeGroupId = route?.groupId ?? null
+  const groupId = routeGroupId ?? groupRooms[0]?.id ?? ''
   const threadId = route?.threadId ?? null
 
   const snapshotRoom = useMemo(
@@ -604,13 +740,23 @@ export function BotGroupRoomView({
     [groupId, groupRooms],
   )
   const [pageRoom, setPageRoom] = useState<BotGroupRoom | null>(null)
+  const isDeletedActiveRoute = Boolean(routeGroupId && snapshotReady && !snapshotRoom)
+
+  useEffect(() => {
+    if (!isDeletedActiveRoute) return
+    setPageRoom(null)
+    setMessages([])
+    setHash('#chat')
+  }, [isDeletedActiveRoute])
+
   const room = useMemo(() => {
+    if (isDeletedActiveRoute) return null
     const matchingPage = pageRoom?.id === groupId ? pageRoom : null
     if (matchingPage && snapshotRoom) {
       return snapshotRoom.revision > matchingPage.revision ? snapshotRoom : matchingPage
     }
     return matchingPage ?? snapshotRoom
-  }, [groupId, pageRoom, snapshotRoom])
+  }, [groupId, isDeletedActiveRoute, pageRoom, snapshotRoom])
 
   const [messages, setMessages] = useState<BotGroupMessage[]>([])
   const [hasEarlier, setHasEarlier] = useState(false)
@@ -627,13 +773,46 @@ export function BotGroupRoomView({
   const [threadRenameDraft, setThreadRenameDraft] = useState('')
   const threadRenameInputRef = useRef<HTMLInputElement>(null)
 
-  // Composer state
-  const [draft, setDraft] = useState('')
+  // Composer state (persisted per group / per thread via composerDraft.ts)
+  const groupDraftKey = useMemo(
+    () => (groupId ? draftKey(threadId ? `bot-group:${groupId}:${threadId}` : `bot-group:${groupId}`) : null),
+    [groupId, threadId],
+  )
+  const [draft, setDraftState] = useState(() =>
+    groupDraftKey ? (getComposerDraft(groupDraftKey)?.input ?? '') : '',
+  )
   const [caretPos, setCaretPos] = useState(0)
   const [mentionIndex, setMentionIndex] = useState(0)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const scrollerRef = useRef<HTMLDivElement>(null)
   const stickToBottomRef = useRef(true)
+
+  useEffect(() => {
+    const restored = groupDraftKey ? (getComposerDraft(groupDraftKey)?.input ?? '') : ''
+    setDraftState(restored)
+    setCaretPos(restored.length)
+  }, [groupDraftKey])
+
+  useEffect(() => {
+    if (!groupDraftKey) return
+    return subscribeComposerDraft((key, nextDraft) => {
+      if (key !== groupDraftKey) return
+      setDraftState((prev) => (prev === nextDraft.input ? prev : nextDraft.input))
+    })
+  }, [groupDraftKey])
+
+  const setDraft = useCallback(
+    (nextOrUpdater: string | ((prev: string) => string)) => {
+      setDraftState((prev) => {
+        const next = typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater
+        if (groupDraftKey) {
+          setComposerDraft(groupDraftKey, { input: next, quotes: [], attachments: [] })
+        }
+        return next
+      })
+    },
+    [groupDraftKey],
+  )
 
   // Auto-resize composer textarea height smoothly
   useLayoutEffect(() => {
@@ -643,9 +822,12 @@ export function BotGroupRoomView({
     el.style.height = `${Math.min(176, Math.max(26, el.scrollHeight))}px`
   }, [draft])
 
+  const pageReqSeqRef = useRef(0)
+
   const loadLatestPage = useCallback(
     async (silent = false) => {
       if (!groupId || !isTauriRuntime()) return
+      const reqSeq = ++pageReqSeqRef.current
       if (!silent) setLoading(true)
       try {
         const res = await api.botGroupRoomPage({
@@ -653,13 +835,15 @@ export function BotGroupRoomView({
           threadId,
           limit: PAGE_SIZE,
         })
+        if (reqSeq !== pageReqSeqRef.current) return
         setPageRoom(res.room)
         setMessages(res.messages)
         setHasEarlier(res.hasEarlier)
       } catch (err) {
+        if (reqSeq !== pageReqSeqRef.current) return
         if (!silent) notifyError(botErrorMessage(err))
       } finally {
-        if (!silent) setLoading(false)
+        if (!silent && reqSeq === pageReqSeqRef.current) setLoading(false)
       }
     },
     [groupId, threadId],
@@ -668,6 +852,9 @@ export function BotGroupRoomView({
   useEffect(() => {
     stickToBottomRef.current = true
     void loadLatestPage(false)
+    return () => {
+      pageReqSeqRef.current += 1
+    }
   }, [loadLatestPage])
 
   useEffect(() => {
@@ -753,6 +940,7 @@ export function BotGroupRoomView({
 
   const {
     liveByConversationId,
+    settledDetailsByOperationId,
     waitingSeats,
     selectedWaitingSeat,
     setSelectedWaitingConversationId,
@@ -761,7 +949,7 @@ export function BotGroupRoomView({
     resolveSessionConsent,
     dismissUserPrompt,
     persistApprovedSandbox,
-  } = useBotGroupSeatLive(activeSeats, botById)
+  } = useBotGroupSeatLive(activeSeats, botById, messages)
 
   const handleScroll = () => {
     const el = scrollerRef.current
@@ -868,7 +1056,25 @@ export function BotGroupRoomView({
       })
       return next
     })
-  }, [])
+  }, [setDraft])
+
+  const handleSendHtmlPrompt = useCallback(
+    (botName: string, prompt: string) => {
+      const trimmed = prompt.trim()
+      if (!trimmed) return
+      const next = prefixDraftWithMention(trimmed, botName)
+      setDraft(next)
+      setCaretPos(next.length)
+      requestAnimationFrame(() => {
+        const el = textareaRef.current
+        if (el) {
+          el.focus()
+          el.setSelectionRange(next.length, next.length)
+        }
+      })
+    },
+    [setDraft],
+  )
 
   const openBotHome = useCallback(
     async (bot: BotSummary) => {
@@ -926,6 +1132,9 @@ export function BotGroupRoomView({
   }
 
   const handleTextareaKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    // Protect Chinese/Japanese/Korean IME candidate confirmation from triggering mention pick or send
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+
     if (activeMention && mentionCandidates.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault()
@@ -954,7 +1163,7 @@ export function BotGroupRoomView({
       }
     }
 
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
       void handleSend()
     }
@@ -1450,10 +1659,12 @@ export function BotGroupRoomView({
                             ? liveByConversationId.get(turn.conversationId)
                             : undefined
                         }
+                        settled={settledDetailsByOperationId.get(turn.operationId)}
                         zh={zh}
                         onStopTurn={(bId) => void handleStop(bId)}
                         onMentionReply={handleMentionReply}
                         onOpenBotHome={(b) => void openBotHome(b)}
+                        onSendHtmlPrompt={handleSendHtmlPrompt}
                       />
                     ))}
 

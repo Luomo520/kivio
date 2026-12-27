@@ -793,6 +793,12 @@ export function BotItemsPanel({
   const [detailCache, setDetailCache] = useState<Record<number, BotItemDetail>>({})
   const [commentDraft, setCommentDraft] = useState('')
   const [sendingComment, setSendingComment] = useState(false)
+  const [editingNumber, setEditingNumber] = useState<number | null>(null)
+  const [editTitle, setEditTitle] = useState('')
+  const [editDoneMeans, setEditDoneMeans] = useState('')
+  const [editDescription, setEditDescription] = useState('')
+  const [editCloseNote, setEditCloseNote] = useState('')
+  const [savingEdit, setSavingEdit] = useState(false)
   // 请求序号与挂载守卫：只有最新一次请求的结果才允许写入状态，避免旧响应覆盖新 Bot 或卸载后写状态
   const mountedRef = useRef(true)
   useEffect(() => {
@@ -816,6 +822,12 @@ export function BotItemsPanel({
     setExpandedNumber(null)
     setDetailCache({})
     setCommentDraft('')
+    setEditingNumber(null)
+    setEditTitle('')
+    setEditDoneMeans('')
+    setEditDescription('')
+    setEditCloseNote('')
+    setSavingEdit(false)
     setCreating(false)
     setNewTitle('')
     setNewDoneMeans('')
@@ -964,8 +976,50 @@ export function BotItemsPanel({
     const next = expandedNumber === itemNumber ? null : itemNumber
     setExpandedNumber(next)
     setCommentDraft('')
+    if (next !== editingNumber) {
+      setEditingNumber(null)
+    }
     if (next !== null) {
       void loadDetail(next)
+    }
+  }
+
+  const handleStartEdit = (item: BotItem) => {
+    setEditingNumber(item.number)
+    setEditTitle(item.title)
+    setEditDoneMeans(item.doneMeans || '')
+    setEditDescription(item.description || '')
+    setEditCloseNote(item.closeNote || '')
+  }
+
+  const handleCancelEdit = () => {
+    setEditingNumber(null)
+  }
+
+  const handleSaveEdit = async (item: BotItem) => {
+    const title = editTitle.trim()
+    if (!title || savingEdit) return
+    const isClosed = item.status === 'done' || item.status === 'canceled'
+    setSavingEdit(true)
+    try {
+      await api.botsSaveItem(botId, {
+        number: item.number,
+        title,
+        doneMeans: editDoneMeans.trim(),
+        description: editDescription.trim(),
+        ...(isClosed ? { closeNote: editCloseNote.trim() } : {}),
+        expectedVersion: item.version,
+      })
+      setEditingNumber(null)
+      await Promise.all([loadItems(), loadDetail(item.number), refreshBotsSnapshot()])
+    } catch (err) {
+      const message = botErrorMessage(err)
+      notifyError(message)
+      if (message.startsWith('conflict:')) {
+        await Promise.all([loadItems(), loadDetail(item.number)])
+      }
+    } finally {
+      setSavingEdit(false)
     }
   }
 
@@ -1437,6 +1491,16 @@ export function BotItemsPanel({
                           <span className="text-[11.5px] text-[var(--text-muted)]">
                             {zh ? '状态' : 'Status'}
                           </span>
+                          {editingNumber !== item.number && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => handleStartEdit(item)}
+                            >
+                              <Pencil size={12} />
+                              <span>{zh ? '编辑' : 'Edit'}</span>
+                            </Button>
+                          )}
                           {onOpenConversation && item.conversationId && (
                             <Button
                               size="sm"
@@ -1458,35 +1522,110 @@ export function BotItemsPanel({
                         </div>
                       </div>
 
-                      {item.doneMeans && (
-                        <div>
-                          <span className="text-[11px] text-[var(--text-muted)]">
-                            {zh ? '完成标准' : 'Done Means'}
-                          </span>
-                          <p className="mt-0.5 select-text whitespace-pre-wrap text-[12px] text-[var(--text)]">
-                            {item.doneMeans}
-                          </p>
+                      {editingNumber === item.number ? (
+                        <div className="space-y-2 rounded-lg border border-[var(--theme-surface-border)] bg-[var(--theme-surface)]/60 p-2.5">
+                          <div className="space-y-1">
+                            <span className="text-[11px] text-[var(--text-muted)]">
+                              {zh ? '标题' : 'Title'}
+                            </span>
+                            <Input
+                              value={editTitle}
+                              onChange={setEditTitle}
+                              placeholder={zh ? '事项标题' : 'Item title'}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && !e.nativeEvent.isComposing && editTitle.trim()) {
+                                  e.preventDefault()
+                                  void handleSaveEdit(item)
+                                }
+                              }}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <span className="text-[11px] text-[var(--text-muted)]">
+                              {zh ? '完成标准' : 'Done Means'}
+                            </span>
+                            <Input
+                              value={editDoneMeans}
+                              onChange={setEditDoneMeans}
+                              placeholder={zh ? '验收标准（选填）' : 'Done means (optional)'}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <span className="text-[11px] text-[var(--text-muted)]">
+                              {zh ? '详情说明' : 'Description'}
+                            </span>
+                            <TextArea
+                              rows={3}
+                              value={editDescription}
+                              onChange={setEditDescription}
+                              placeholder={zh ? '补充背景说明（选填）' : 'Description (optional)'}
+                            />
+                          </div>
+                          {isClosed && (
+                            <div className="space-y-1">
+                              <span className="text-[11px] text-[var(--text-muted)]">
+                                {zh ? '结项结论' : 'Close Note'}
+                              </span>
+                              <TextArea
+                                rows={2}
+                                value={editCloseNote}
+                                onChange={setEditCloseNote}
+                                placeholder={zh ? '结项结论或取消原因（选填）' : 'Close note (optional)'}
+                              />
+                            </div>
+                          )}
+                          <div className="flex justify-end gap-1.5 pt-0.5">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={savingEdit}
+                              onClick={handleCancelEdit}
+                            >
+                              {zh ? '取消' : 'Cancel'}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              disabled={!editTitle.trim() || savingEdit}
+                              onClick={() => void handleSaveEdit(item)}
+                            >
+                              {savingEdit ? (zh ? '保存中…' : 'Saving…') : (zh ? '保存' : 'Save')}
+                            </Button>
+                          </div>
                         </div>
-                      )}
+                      ) : (
+                        <>
+                          {item.doneMeans && (
+                            <div>
+                              <span className="text-[11px] text-[var(--text-muted)]">
+                                {zh ? '完成标准' : 'Done Means'}
+                              </span>
+                              <p className="mt-0.5 select-text whitespace-pre-wrap text-[12px] text-[var(--text)]">
+                                {item.doneMeans}
+                              </p>
+                            </div>
+                          )}
 
-                      {item.description && (
-                        <div>
-                          <span className="text-[11px] text-[var(--text-muted)]">
-                            {zh ? '详情说明' : 'Description'}
-                          </span>
-                          <p className="mt-0.5 select-text whitespace-pre-wrap leading-relaxed text-[var(--text)]">
-                            {item.description}
-                          </p>
-                        </div>
-                      )}
+                          {item.description && (
+                            <div>
+                              <span className="text-[11px] text-[var(--text-muted)]">
+                                {zh ? '详情说明' : 'Description'}
+                              </span>
+                              <p className="mt-0.5 select-text whitespace-pre-wrap leading-relaxed text-[var(--text)]">
+                                {item.description}
+                              </p>
+                            </div>
+                          )}
 
-                      {item.closeNote && (
-                        <div className="select-text border-l-2 border-success/70 pl-2.5 text-[11.5px] text-[var(--text)]">
-                          <span className="font-medium text-success">
-                            {zh ? '结项结论：' : 'Close note: '}
-                          </span>
-                          {item.closeNote}
-                        </div>
+                          {item.closeNote && (
+                            <div className="select-text border-l-2 border-success/70 pl-2.5 text-[11.5px] text-[var(--text)]">
+                              <span className="font-medium text-success">
+                                {zh ? '结项结论：' : 'Close note: '}
+                              </span>
+                              {item.closeNote}
+                            </div>
+                          )}
+                        </>
                       )}
 
                       {item.links.length > 0 && (

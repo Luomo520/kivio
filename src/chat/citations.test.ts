@@ -165,4 +165,44 @@ describe('buildCitationMap', () => {
     expect(map.size).toBe(1)
     expect(map.get(1)).toMatchObject({ kind: 'web', title: 'A' })
   })
+
+  it('hoists code_exec knowledgeHits and deduplicated sequential webCitations without collision', () => {
+    const kbA = 'kb:11111111111111111111111111111111-1'
+    const kbB = 'kb:22222222222222222222222222222222-2'
+    const exec = tool({
+      id: 'ce-1',
+      toolName: 'code_exec',
+      source: 'native',
+      structured_content: {
+        type: 'code_exec',
+        description: 'Cross-check docs and web sources',
+        knowledgeHits: [
+          { n: 1, citation: kbA, kbId: 'kb-1', docId: 'd-1', page: 3, docName: 'spec.pdf', headingPath: 'Auth', score: 0.92, text: 'Token rules' },
+          { n: 1, citation: kbA, kbId: 'kb-1', docId: 'd-1', page: 3, docName: 'spec.pdf', headingPath: 'Auth', score: 0.92, text: 'Token rules' },
+          { n: 2, citation: kbB, docName: 'guide.md', score: 0.85, text: 'Setup notes' },
+        ],
+        webCitations: [
+          { n: 1, title: 'Rust Docs', url: 'https://doc.rust-lang.org/std' },
+          { n: 2, title: 'Rust Docs duplicate', url: 'https://doc.rust-lang.org/std' },
+          { title: 'Broken without url' },
+          { n: 3, title: 'MDN', url: 'https://www.developer.mozilla.org/en-US', snippet: 'ES2023 reference', published_date: '2026-01-10' },
+        ],
+      },
+    })
+    const map = buildCitationMap([exec])
+    expect(map.size).toBe(4)
+    expect(map.get(1)).toMatchObject({ kind: 'web', n: 1, title: 'Rust Docs', url: 'https://doc.rust-lang.org/std', host: 'doc.rust-lang.org' })
+    expect(map.get(2)).toMatchObject({ kind: 'web', n: 2, title: 'MDN', host: 'developer.mozilla.org', snippet: 'ES2023 reference', publishedDate: '2026-01-10' })
+    expect(map.get(kbA)).toMatchObject({ n: 3, citation: kbA, docName: 'spec.pdf', page: 3, headingPath: 'Auth', text: 'Token rules' })
+    expect(map.get(kbB)).toMatchObject({ n: 4, citation: kbB, docName: 'guide.md', text: 'Setup notes' })
+
+    const links = splitCitations(`See [${kbA}], [${kbB}], [1], [2].`, new Set([1, 2]))
+      .filter((node) => node.type === 'link')
+    expect(links.map((node) => node.url)).toEqual([
+      `#kb-cite-${kbA}`,
+      `#kb-cite-${kbB}`,
+      '#kb-cite-1',
+      '#kb-cite-2',
+    ])
+  })
 })

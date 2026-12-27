@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, Search, Trash2, Users, X } from 'lucide-react'
+import { Check, Trash2, Users, X } from 'lucide-react'
+import { getSettingsCached, subscribeSettings } from '../../../api/settingsCache'
 import { api } from '../../../api/tauri'
 import type {
   BotGroupReplyMode,
@@ -9,7 +10,8 @@ import type {
 import { Button, IconButton } from '../../../components/Button'
 import { notifyError } from '../../../components/appNoticeStore'
 import type { Lang } from '../../../components/i18n'
-import { Select } from '../../../settings/public/controls'
+import { SearchInput, Select } from '../../../settings/public/controls'
+import type { AgentRuntimeConfig } from '../../types'
 import { BotAvatar } from '../BotAvatar'
 import {
   botErrorMessage,
@@ -20,10 +22,12 @@ import {
 } from '../botsStore'
 import { BotGroupAvatar } from './BotGroupAvatar'
 import { suggestGroupName } from './groupMentions'
+import { resolveEffectiveBotRuntime } from './useBotGroupSeatLive'
 import './botGroupRoom.css'
 
 const MIN_GROUP_MEMBERS = 2
 const MAX_GROUP_MEMBERS = 12
+const MAX_GROUP_NAME_LENGTH = 64
 
 function encodeReplyModeValue(mode: BotGroupReplyMode): string {
   if (mode.kind === 'all') return 'all'
@@ -38,7 +42,7 @@ function decodeReplyModeValue(value: string, pickedIds: readonly string[]): BotG
     const botId = value.slice(4)
     if (pickedIds.includes(botId)) return { kind: 'bot', botId }
   }
-  return { kind: 'all' }
+  return { kind: 'mentions' }
 }
 
 export function BotGroupModal({
@@ -65,10 +69,25 @@ export function BotGroupModal({
   const [name, setName] = useState('')
   const [nameEdited, setNameEdited] = useState(false)
   const [pickedIds, setPickedIds] = useState<string[]>([])
-  const [replyModeVal, setReplyModeVal] = useState<string>('all')
+  const [replyModeVal, setReplyModeVal] = useState<string>('mentions')
+  const [defaultAgentRuntime, setDefaultAgentRuntime] = useState<AgentRuntimeConfig | null>(null)
   const [search, setSearch] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const initializedKeyRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    let disposed = false
+    const apply = (settings: { chat?: { defaultAgentRuntime?: AgentRuntimeConfig } } | null) => {
+      if (!disposed) setDefaultAgentRuntime(settings?.chat?.defaultAgentRuntime ?? null)
+    }
+    void getSettingsCached().then(apply).catch(() => {})
+    const unsub = subscribeSettings(apply)
+    return () => {
+      disposed = true
+      unsub()
+    }
+  }, [open])
 
   useEffect(() => {
     if (!open) {
@@ -101,7 +120,7 @@ export function BotGroupModal({
       setPickedIds(chosen)
       setName('')
       setNameEdited(false)
-      setReplyModeVal('all')
+      setReplyModeVal(chosen[0] ? `bot:${chosen[0]}` : 'mentions')
     }
     setSearch('')
     setSubmitting(false)
@@ -139,7 +158,7 @@ export function BotGroupModal({
     if (replyModeVal.startsWith('bot:')) {
       const botId = replyModeVal.slice(4)
       if (!pickedIds.includes(botId)) {
-        setReplyModeVal('all')
+        setReplyModeVal('mentions')
       }
     }
   }, [pickedIds, replyModeVal])
@@ -224,7 +243,8 @@ export function BotGroupModal({
       )
       return
     }
-    const finalName = effectiveName.trim() || suggestedName || (zh ? '数字员工群聊' : 'Bot Group')
+    const rawFinalName = effectiveName.trim() || suggestedName || (zh ? '数字员工群聊' : 'Bot Group')
+    const finalName = [...rawFinalName].slice(0, MAX_GROUP_NAME_LENGTH).join('')
     const replyMode = decodeReplyModeValue(replyModeVal, pickedIds)
     setSubmitting(true)
     try {
@@ -313,7 +333,7 @@ export function BotGroupModal({
             <input
               ref={nameInputRef}
               type="text"
-              maxLength={80}
+              maxLength={MAX_GROUP_NAME_LENGTH}
               value={nameEdited ? name : ''}
               placeholder={suggestedName || (zh ? '给群聊起个名字…' : 'Name this group…')}
               aria-label={zh ? '群聊名称' : 'Group name'}
@@ -346,17 +366,12 @@ export function BotGroupModal({
               {zh ? '群成员' : 'Members'}
             </span>
             {bots.length > 5 && (
-              <div className="relative w-44">
-                <Search
-                  size={12.5}
-                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
-                />
-                <input
-                  type="text"
+              <div className="w-44">
+                <SearchInput
                   value={search}
-                  onChange={(e) => setSearch(e.target.value)}
+                  onChange={setSearch}
+                  clearLabel={zh ? '清除搜索' : 'Clear filter'}
                   placeholder={zh ? '搜索…' : 'Filter…'}
-                  className="kv-input h-7 w-full pl-7 text-[12px]"
                 />
               </div>
             )}
@@ -379,10 +394,13 @@ export function BotGroupModal({
                 const lower = bot.name.trim().toLowerCase()
                 const collidingId = pickedLowerNames.get(lower)
                 const nameConflict = Boolean(!picked && collidingId && collidingId !== bot.id)
+                const effectiveRt = resolveEffectiveBotRuntime(bot, defaultAgentRuntime)
                 const runtimeBadge =
-                  bot.runtime.agentRuntime.kind === 'external'
-                    ? (bot.runtime.agentRuntime.externalAgentId ?? 'CLI')
-                    : (bot.runtime.model ?? (zh ? '内置' : 'Built-in'))
+                  effectiveRt.kind === 'external'
+                    ? (effectiveRt.externalAgentId ?? 'CLI')
+                    : (bot.runtime.followDefault
+                        ? (zh ? '默认内置' : 'Default Built-in')
+                        : (bot.runtime.model ?? (zh ? '内置' : 'Built-in')))
 
                 return (
                   <button

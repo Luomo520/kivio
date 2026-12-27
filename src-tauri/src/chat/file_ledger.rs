@@ -61,11 +61,42 @@ fn path_arg(arguments: &str) -> Option<String> {
 }
 
 /// Scan the summarized messages for read/modify file ops, in message order.
-/// Skips tool calls that errored (a failed op didn't touch the file).
+/// Skips ordinary tool calls that errored (a failed op didn't touch the file),
+/// while `code_exec` always contributes its recorded `touchedFiles` even on
+/// `Error` or `Cancelled` because earlier sub-calls may already have touched files.
 fn collect_ops(messages: &[&ChatMessage]) -> Vec<FileOp> {
     let mut ops = Vec::new();
     for message in messages {
         for call in &message.tool_calls {
+            if call.name == crate::chat::code_exec::CODE_EXEC_NAME {
+                if let Some(touched) = call
+                    .structured_content
+                    .as_ref()
+                    .and_then(|value| value.get("touchedFiles"))
+                {
+                    if let Some(reads) = touched.get("read").and_then(Value::as_array) {
+                        for raw in reads.iter().filter_map(Value::as_str) {
+                            if let Some(path) = sanitize_path(raw) {
+                                ops.push(FileOp {
+                                    path,
+                                    modified: false,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(modified) = touched.get("modified").and_then(Value::as_array) {
+                        for raw in modified.iter().filter_map(Value::as_str) {
+                            if let Some(path) = sanitize_path(raw) {
+                                ops.push(FileOp {
+                                    path,
+                                    modified: true,
+                                });
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if matches!(call.status, ToolCallStatus::Error) {
                 continue;
             }
@@ -372,5 +403,54 @@ mod tests {
     #[test]
     fn empty_ledger_renders_empty() {
         assert_eq!(render_block(&FileLedger::default()), "");
+    }
+
+    #[test]
+    fn code_exec_touched_files_recorded_on_success_error_and_cancelled() {
+        let make_code_exec = |id: &str, status: ToolCallStatus, touched: Value| ToolCallRecord {
+            id: id.into(),
+            name: "code_exec".into(),
+            source: "native".into(),
+            server_id: None,
+            arguments: r#"{"description":"batch","code":"return 1"}"#.into(),
+            status,
+            result_preview: None,
+            error: None,
+            duration_ms: None,
+            started_at: None,
+            completed_at: None,
+            round: 0,
+            sensitive: false,
+            artifacts: Vec::new(),
+            trace_id: None,
+            span_id: None,
+            structured_content: Some(serde_json::json!({
+                "type": "code_exec",
+                "touchedFiles": touched,
+            })),
+        };
+        let m = msg(vec![
+            make_code_exec(
+                "c1",
+                ToolCallStatus::Error,
+                serde_json::json!({
+                    "read": ["src/a.rs", "src/shared.rs"],
+                    "modified": ["src/shared.rs"],
+                    "unbounded": false
+                }),
+            ),
+            make_code_exec(
+                "c2",
+                ToolCallStatus::Cancelled,
+                serde_json::json!({
+                    "read": ["src/b\u{0007}.rs"],
+                    "modified": ["src/c.rs"],
+                    "unbounded": true
+                }),
+            ),
+        ]);
+        let ledger = build_from(&[&m]);
+        assert_eq!(ledger.read_files, vec!["src/a.rs", "src/b .rs"]);
+        assert_eq!(ledger.modified_files, vec!["src/shared.rs", "src/c.rs"]);
     }
 }

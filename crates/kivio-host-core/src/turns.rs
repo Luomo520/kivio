@@ -355,6 +355,25 @@ impl ChatRuntimeState {
             .unwrap_or_default()
     }
 
+    pub fn has_pending_for_generation(
+        &self,
+        conversation_id: &str,
+        generation: u64,
+        kind: kivio_agent_sdk::agent::events::InputKind,
+    ) -> bool {
+        let indexes = self.indexes();
+        if !is_generation_active(&indexes, conversation_id, generation) {
+            return false;
+        }
+        let queue = match kind {
+            kivio_agent_sdk::agent::events::InputKind::Steer => &indexes.pending_steering,
+            kivio_agent_sdk::agent::events::InputKind::FollowUp => &indexes.pending_follow_up,
+        };
+        queue
+            .get(conversation_id)
+            .is_some_and(|messages| !messages.is_empty())
+    }
+
     pub fn has_pending_input(&self, conversation_id: &str) -> bool {
         let indexes = self.indexes();
         indexes
@@ -815,6 +834,11 @@ impl kivio_agent_sdk::agent::control::AgentRunControl for ChatRunControl {
         }
     }
 
+    fn has_pending(&self, kind: kivio_agent_sdk::agent::events::InputKind) -> bool {
+        self.runtime
+            .has_pending_for_generation(&self.conversation_id, self.generation, kind)
+    }
+
     fn wait_inactive(&self) -> kivio_agent_sdk::agent::AgentHostFuture<'_, ()> {
         Box::pin(
             self.runtime
@@ -1013,17 +1037,61 @@ mod tests {
             AgentRunHandle::new(identity(generation), std::sync::Arc::new(current_control));
         assert!(current.take_steering().is_empty());
         assert!(current.take_follow_up().is_empty());
+        assert!(!current.has_pending(kivio_agent_sdk::agent::events::InputKind::Steer));
+        assert!(!current.has_pending(kivio_agent_sdk::agent::events::InputKind::FollowUp));
         assert_eq!(current.steer(message("new")), InputAdmission::Accepted);
+        assert!(current.has_pending(kivio_agent_sdk::agent::events::InputKind::Steer));
+        assert!(!current.has_pending(kivio_agent_sdk::agent::events::InputKind::FollowUp));
         assert_eq!(current.follow_up(message("new")), InputAdmission::Accepted);
+        assert!(current.has_pending(kivio_agent_sdk::agent::events::InputKind::FollowUp));
+        assert!(!old.has_pending(kivio_agent_sdk::agent::events::InputKind::Steer));
+        assert!(!old.has_pending(kivio_agent_sdk::agent::events::InputKind::FollowUp));
         assert_eq!(old.stop(), StopAdmission::Inactive);
         assert_eq!(old.steer(message("late")), InputAdmission::Inactive);
         assert_eq!(old.follow_up(message("late")), InputAdmission::Inactive);
         assert!(old.take_steering().is_empty());
         assert!(old.take_follow_up().is_empty());
         assert_eq!(current.take_steering(), vec![message("new")]);
+        assert!(!current.has_pending(kivio_agent_sdk::agent::events::InputKind::Steer));
+        assert!(current.has_pending(kivio_agent_sdk::agent::events::InputKind::FollowUp));
         assert_eq!(current.take_follow_up(), vec![message("new")]);
+        assert!(!current.has_pending(kivio_agent_sdk::agent::events::InputKind::FollowUp));
         assert!(current.active());
         assert!(!current_cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn has_pending_for_generation_is_nondestructive_and_generation_scoped() {
+        use kivio_agent_sdk::agent::events::InputKind;
+
+        let runtime = ChatRuntimeState::default();
+        let gen1 = runtime.begin_generation("conv");
+        let steer = SteeringMessage::new("s1".into(), "stop and inspect").unwrap();
+        let follow = SteeringMessage::new("f1".into(), "then summarize").unwrap();
+
+        assert!(!runtime.has_pending_for_generation("conv", gen1, InputKind::Steer));
+        assert!(!runtime.has_pending_for_generation("conv", gen1, InputKind::FollowUp));
+
+        assert!(runtime.push_steering_for_generation("conv", gen1, steer.clone()));
+        assert!(runtime.has_pending_for_generation("conv", gen1, InputKind::Steer));
+        assert!(!runtime.has_pending_for_generation("conv", gen1, InputKind::FollowUp));
+        // Repeated probes do not consume the message.
+        assert!(runtime.has_pending_for_generation("conv", gen1, InputKind::Steer));
+        assert_eq!(
+            runtime.take_steering_for_generation("conv", gen1),
+            vec![steer.clone()]
+        );
+        assert!(!runtime.has_pending_for_generation("conv", gen1, InputKind::Steer));
+
+        assert!(runtime.push_follow_up_for_generation("conv", gen1, follow.clone()));
+        assert!(!runtime.has_pending_for_generation("conv", gen1, InputKind::Steer));
+        assert!(runtime.has_pending_for_generation("conv", gen1, InputKind::FollowUp));
+
+        assert!(runtime.cancel_generation("conv", gen1));
+        let gen2 = runtime.begin_generation("conv");
+        assert!(runtime.push_steering_for_generation("conv", gen2, steer));
+        assert!(!runtime.has_pending_for_generation("conv", gen1, InputKind::Steer));
+        assert!(runtime.has_pending_for_generation("conv", gen2, InputKind::Steer));
     }
 
     #[tokio::test]

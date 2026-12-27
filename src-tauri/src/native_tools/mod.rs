@@ -84,6 +84,23 @@ pub(crate) async fn run_command_with_outcome<R: kivio_tools::ShellToolRuntime>(
     .await
 }
 
+pub(crate) async fn run_command_with_exit_outcome<R: kivio_tools::ShellToolRuntime>(
+    workspace: &NativeToolWorkspace,
+    arguments: &Value,
+    state: Option<&R>,
+    conversation_id: Option<&str>,
+    environment: &[(String, String)],
+) -> Result<(String, ShellToolOutcome), String> {
+    kivio_tools::native_tools::run_command_with_exit_outcome(
+        workspace,
+        arguments,
+        state.map(|s| s as &dyn kivio_tools::ShellToolRuntime),
+        conversation_id,
+        environment,
+    )
+    .await
+}
+
 pub async fn bash_output<R: kivio_tools::ShellToolRuntime>(
     state: &R,
     arguments: &Value,

@@ -187,6 +187,15 @@
     padding-right: 10px !important;
   }
 
+  .kv-sidebar-groups {
+    scrollbar-gutter: auto;
+    padding-inline: 8px;
+  }
+
+  .kv-sidebar-groups > .kv-reorder-line {
+    right: 8px;
+  }
+
   /* 3. 顶栏紧凑单行布局：取消侧栏预留宽度，防止标题与按钮挤压溢出 */
   .chat-titlebar-strip {
     height: calc(48px + env(safe-area-inset-top));

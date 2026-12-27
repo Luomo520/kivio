@@ -357,3 +357,144 @@ fn installed_cli_saves_kivio_image_in_its_reply() {
         });
     });
 }
+
+#[test]
+fn workflow_bot_conv_auto_exposes_knowledge_and_bot_tools_without_opening_archived_chats() {
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("workflow-bot-mcp", |app, dir| {
+        app.manage(OrchestrationQueue::load(&dir.join("queue")).unwrap());
+        let bots = crate::bots::Bots::load(dir.join("bots")).unwrap();
+        let kb_id = indexed_library(app);
+        let (bot, _) = bots
+            .store
+            .create_bot(crate::bots::types::BotCreateInput {
+                name: "WorkflowBot".into(),
+                knowledge_base_ids: Some(vec![kb_id]),
+                ..Default::default()
+            })
+            .unwrap();
+        let bot_id = bot.id.clone();
+        let bot_home = bots.store.bot_home_dir(&bot);
+        app.manage(bots);
+
+        run_peer(async {
+            let host = configure_services(app).await;
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+            // 1. Active `conv_auto_*` workflow Bot run (archived=true) MUST expose
+            //    kivio_knowledge_search, bot_items, bot_memory_forget, and bot_send.
+            let auto_id = "conv_auto_wf1_node1";
+            let mut auto_chat = conversation(auto_id);
+            auto_chat.archived = true;
+            auto_chat.bot_id = Some(bot_id.clone());
+            auto_chat.external_cwd = Some(bot_home.to_string_lossy().into_owned());
+            repository(app).create(app, auto_chat).await.unwrap();
+            crate::bots::runtime::on_bot_turn_started(app, &bot_id, auto_id);
+
+            let lease = issue_chat_credential(app, auto_id, ChatMcpClient::Standard)
+                .await
+                .unwrap();
+            mcp_initialize(&client, &lease).await;
+            let names = mcp_rpc(
+                &client,
+                &lease,
+                json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"tool_search","arguments":{"query":"","names_only":true}}}),
+            )
+            .await;
+            let tool_names: Vec<String> = names["result"]["structuredContent"]["names"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            for expected in [
+                "kivio_knowledge_search",
+                "bot_items",
+                "bot_memory_forget",
+                "bot_send",
+            ] {
+                assert!(
+                    tool_names.iter().any(|n| n == expected),
+                    "expected {expected} in workflow bot deferred tools, got {tool_names:?}"
+                );
+            }
+            // Interactive image generation and workflow-control tools must stay excluded.
+            assert!(!tool_names.iter().any(|n| n == "kivio_generate_image"));
+            assert!(!tool_names.iter().any(|n| n == "automation"));
+
+            let kb_res = mcp_call(
+                &client,
+                &lease,
+                "kivio_knowledge_search",
+                json!({"query": "marigold"}),
+            )
+            .await;
+            assert!(
+                kb_res["isError"].as_bool() != Some(true),
+                "knowledge search failed: {kb_res}"
+            );
+            assert!(
+                kb_res["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("marigold"),
+                "unexpected kb result: {kb_res}"
+            );
+
+            let items_res = mcp_call(&client, &lease, "bot_items", json!({"action": "list"})).await;
+            assert!(
+                items_res["isError"].as_bool() != Some(true),
+                "bot_items failed: {items_res}"
+            );
+
+            // End the active turn; subsequent calls on the same lease must be rejected.
+            let bots_svc = crate::bots::service(app);
+            let _ = bots_svc
+                .memory_turns
+                .finish_turn_guard(&bots_svc.store, &bot_id, auto_id);
+            let after_end = mcp_call(&client, &lease, "bot_items", json!({"action": "list"})).await;
+            assert_eq!(after_end["isError"].as_bool(), Some(true));
+            drop(lease);
+
+            // 2. Ordinary archived Bot conversation (non-`conv_auto_*`) must stay blocked.
+            let archived_ordinary = "conv_archived_bot_chat";
+            let mut ordinary_chat = conversation(archived_ordinary);
+            ordinary_chat.archived = true;
+            ordinary_chat.bot_id = Some(bot_id.clone());
+            ordinary_chat.external_cwd = Some(bot_home.to_string_lossy().into_owned());
+            repository(app).create(app, ordinary_chat).await.unwrap();
+            let archived_lease =
+                issue_chat_credential(app, archived_ordinary, ChatMcpClient::Standard)
+                    .await
+                    .unwrap();
+            mcp_initialize(&client, &archived_lease).await;
+            let archived_names = mcp_rpc(
+                &client,
+                &archived_lease,
+                json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"tool_search","arguments":{"query":"","names_only":true}}}),
+            )
+            .await;
+            let archived_list: Vec<String> = archived_names["result"]["structuredContent"]["names"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            for forbidden in [
+                "kivio_knowledge_search",
+                "bot_items",
+                "bot_memory_forget",
+                "bot_send",
+            ] {
+                assert!(
+                    !archived_list.iter().any(|n| n == forbidden),
+                    "ordinary archived conversation leaked {forbidden}: {archived_list:?}"
+                );
+            }
+
+            host.abort();
+        });
+    });
+}

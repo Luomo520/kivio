@@ -50,13 +50,14 @@ vi.mock('../../api/tauri', () => ({
     botsListTemplates: vi.fn(async () => [
       {
         id: 'daily_chief',
-        category: 'daily',
+        category: 'collaboration',
         name: '首席日常助理',
         line: '统筹日程、待办事项与信息跟进',
         purpose: '统筹日常优先事项，把零散事务收拢成清晰可交付的结论与行动项。',
         watches: '每日待办、跨天卡点',
         does: '拆解事项、跟进进度、输出简报',
         reports: '一页清晰结论卡',
+        boundaries: ['未经主人确认不对外发送消息。'],
         firstChat: '先问清日常工作节奏',
         mascot: 'sunbird',
         color: '#fde68a',
@@ -168,7 +169,6 @@ const sampleBot: BotSummary = {
   },
   itemsStaleDays: 7,
   itemsSeenEventId: 0,
-  connector: null,
   sortOrder: 0,
   createdAt: 1700000000,
   updatedAt: 1700000100,
@@ -633,7 +633,14 @@ describe('BotsWorkbench', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /模板/ }))
     const tplButton = await screen.findByText('统筹日程、待办事项与信息跟进')
+    expect(screen.getByRole('button', { name: 'AI 协作' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '研发设计' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '调研数据' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '内容社群' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '财务事务' })).toBeInTheDocument()
     fireEvent.click(tplButton)
+    expect(screen.getByText('边界禁忌')).toBeInTheDocument()
+    expect(screen.getByText('未经主人确认不对外发送消息。')).toBeInTheDocument()
 
     const useTplBtn = await screen.findByRole('button', { name: /使用此模板/ })
     fireEvent.click(useTplBtn)

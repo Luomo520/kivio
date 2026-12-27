@@ -1093,6 +1093,15 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         }
         agent_prepare::apply_mentioned_mcp_preferences(&mut tools, &mentioned_mcp_server_ids);
         super::tooling::move_mcp_tools_to_end(&mut tools);
+        let is_bot_kickoff = conversation.bot_id.is_some()
+            && last_user_api_content.is_some_and(crate::bots::types::is_bot_kickoff_message);
+        crate::chat::code_exec::maybe_mount_tool(
+            &mut tools,
+            effective_chat_tools.code_mode,
+            chat_mode,
+            builder_mode,
+            is_bot_kickoff,
+        );
         crate::chat::tool_on_demand::configure_tools(
             &mut tools,
             effective_chat_tools.tools_on_demand,

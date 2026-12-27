@@ -32,7 +32,31 @@ fn can_mount_ordinary_bot_send(app: &AppHandle, conversation_id: &str) -> bool {
         .is_ok_and(|conv| !conv.agent_runtime.is_chat())
 }
 
+fn resolve_headless_bot_home_conversation(
+    app: &AppHandle,
+    conversation_id: &str,
+) -> Option<crate::chat::Conversation> {
+    let bots = super::try_service(app)?;
+    let bot_id =
+        if let Some((bot_id, _)) = crate::automation::parse_bot_conversation_id(conversation_id) {
+            bot_id.to_string()
+        } else if conversation_id.starts_with("conv_auto_") {
+            crate::chat::storage::load_conversation(app, conversation_id)
+                .ok()?
+                .bot_id
+                .filter(|id| !id.trim().is_empty())?
+        } else {
+            return None;
+        };
+    let bot = bots.store.get_bot(&bot_id).ok().filter(|b| !b.paused)?;
+    let home_id = bot.home_conversation_id.as_deref()?;
+    crate::chat::storage::load_conversation(app, home_id).ok()
+}
+
 fn conversation_has_remote_bot_links(app: &AppHandle, conversation_id: &str) -> bool {
+    if let Some(home_conv) = resolve_headless_bot_home_conversation(app, conversation_id) {
+        return !super::remote::available(app, &home_conv).is_empty();
+    }
     if crate::automation::parse_bot_conversation_id(conversation_id).is_some()
         || conversation_id.starts_with("conv_auto_")
     {
@@ -504,9 +528,22 @@ pub async fn execute_bot_tool(
                     .ok()
                     .map(|svc| svc.store().environment_id());
                 if let Some(environment) = parse_bot_send_environment_id(arguments, self_env)? {
+                    if is_headless_automation {
+                        if args.action != "list"
+                            && !caller_bot.as_ref().is_some_and(|bot| {
+                                bots.memory_turns
+                                    .is_active_bot_turn(&bot.id, conversation_id)
+                            })
+                        {
+                            return Err("无头工作流缺少当前 Bot 的执行授权".into());
+                        }
+                        let home_thread =
+                            resolve_headless_bot_home_conversation(app, conversation_id)
+                                .ok_or("跨设备协作需要已启用且拥有主话题的 Bot")?;
+                        return super::remote::call(app, &home_thread, environment, &args).await;
+                    }
                     let thread = loaded_conv
                         .as_ref()
-                        .filter(|_| !is_headless_automation)
                         .ok_or("跨设备协作需要已授权的 Bot 会话")?;
                     return super::remote::call(app, thread, environment, &args).await;
                 }
@@ -830,7 +867,12 @@ pub async fn execute_bot_tool(
                             "threadId": b.thread_id,
                         });
                     }
-                    if let Some(thread) = &loaded_conv {
+                    let headless_home = if is_headless_automation {
+                        resolve_headless_bot_home_conversation(app, conversation_id)
+                    } else {
+                        None
+                    };
+                    if let Some(thread) = headless_home.as_ref().or(loaded_conv.as_ref()) {
                         let links = super::remote::available(app, thread);
                         if !links.is_empty() {
                             result["linkedEnvironments"] = Value::Array(links);

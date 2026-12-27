@@ -158,6 +158,31 @@ impl SecretRedactor for DefaultSecretRedactor {
 pub trait ShellToolRuntime: Send + Sync {
     fn playwright_extension_token(&self) -> String;
     fn background_commands(&self) -> Arc<BackgroundCommandRegistry>;
+    /// Whether child shell processes may inherit host secret env vars (e.g.
+    /// `PLAYWRIGHT_MCP_EXTENSION_TOKEN` or vault environment bindings). Defaults to `true`;
+    /// `code_exec` inner `bash` calls disable this while retaining token visibility for redaction.
+    fn allow_secret_env(&self) -> bool {
+        true
+    }
+}
+
+/// Wrapper over any [`ShellToolRuntime`] that disables child-process secret env injection
+/// (`allow_secret_env() == false`) while keeping `playwright_extension_token()` active for
+/// output redaction and sharing the same [`BackgroundCommandRegistry`].
+pub struct NoSecretEnvShellRuntime<'a, R: ShellToolRuntime + ?Sized>(pub &'a R);
+
+impl<R: ShellToolRuntime + ?Sized> ShellToolRuntime for NoSecretEnvShellRuntime<'_, R> {
+    fn playwright_extension_token(&self) -> String {
+        self.0.playwright_extension_token()
+    }
+
+    fn background_commands(&self) -> Arc<BackgroundCommandRegistry> {
+        self.0.background_commands()
+    }
+
+    fn allow_secret_env(&self) -> bool {
+        false
+    }
 }
 
 /// Standalone [`ShellToolRuntime`] for tests and headless callers.
@@ -641,14 +666,36 @@ pub fn default_native_tool_meta(name: &str) -> Option<NativeToolMeta> {
             read_only: false,
             read_only_actions: &["list", "get", "runs"],
         },
-        "present_artifacts" | "html_render" | "html_preview" | "kivio_inspect" | "memory_read"
-        | "memory_search" => NativeToolMeta {
-            parallel_safe: false,
+        "tool_search" => NativeToolMeta {
+            parallel_safe: true,
             timeout: ToolTimeout::Default,
             arguments: ArgumentPolicy::Schema,
             read_only: true,
             read_only_actions: &[],
         },
+        "tool_call" => NativeToolMeta {
+            parallel_safe: false,
+            timeout: ToolTimeout::Default,
+            arguments: ArgumentPolicy::Schema,
+            read_only: false,
+            read_only_actions: &[],
+        },
+        "code_exec" => NativeToolMeta {
+            parallel_safe: false,
+            timeout: ToolTimeout::Managed,
+            arguments: ArgumentPolicy::Schema,
+            read_only: true,
+            read_only_actions: &[],
+        },
+        "html_render" | "html_preview" | "kivio_inspect" | "memory_read" | "memory_search" => {
+            NativeToolMeta {
+                parallel_safe: false,
+                timeout: ToolTimeout::Default,
+                arguments: ArgumentPolicy::Schema,
+                read_only: true,
+                read_only_actions: &[],
+            }
+        }
         "memory_modify" => NativeToolMeta {
             parallel_safe: false,
             timeout: ToolTimeout::Default,

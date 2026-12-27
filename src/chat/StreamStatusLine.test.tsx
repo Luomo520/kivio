@@ -389,7 +389,6 @@ describe('StreamStatusLine', () => {
       soulSummary: '',
       soulSignature: 's1',
       memorySignature: 'm1',
-      connector: null,
       sortOrder: 0,
       createdAt: 1,
       updatedAt: 1,

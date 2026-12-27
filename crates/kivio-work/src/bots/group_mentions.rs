@@ -36,6 +36,7 @@ pub enum BotGroupReplyMode {
 pub struct NamedMember {
     pub id: String,
     pub name: String,
+    pub slug: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +63,7 @@ pub struct OwnerPostReach {
     pub compact_command: Option<Option<String>>,
 }
 
-const BROADCAST_TOKENS: &[&str] = &["everyone", "所有人", "全体成员", "all"];
+const BROADCAST_TOKENS: &[&str] = &["everyone", "所有人", "全体成员", "全体", "all"];
 
 fn blank_range(bytes: &mut [u8], start: usize, end: usize) {
     let limit = end.min(bytes.len());
@@ -80,16 +81,22 @@ pub fn blank_unaddressed_spans(text: &str, include_code_and_blockquotes: bool) -
     let mut out = text.as_bytes().to_vec();
     let raw = text;
 
-    // 1. Blank `<quoted_room_history>...</quoted_room_history>`
-    let open_tag = "<quoted_room_history>";
+    // 1. Blank `<quoted_room_history ...>...</quoted_room_history>` (case-insensitive, optional attrs)
+    let raw_lower_ascii = raw.to_ascii_lowercase();
+    let open_prefix = "<quoted_room_history";
     let close_tag = "</quoted_room_history>";
     let mut search_from = 0;
-    while let Some(rel) = raw[search_from..].find(open_tag) {
+    while let Some(rel) = raw_lower_ascii[search_from..].find(open_prefix) {
         let start = search_from + rel;
-        let after_open = start + open_tag.len();
-        let end = raw[after_open..]
+        let after_prefix = start + open_prefix.len();
+        let next_byte = raw_lower_ascii.as_bytes().get(after_prefix).copied();
+        if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            search_from = after_prefix;
+            continue;
+        }
+        let end = raw_lower_ascii[after_prefix..]
             .find(close_tag)
-            .map(|c| after_open + c + close_tag.len())
+            .map(|c| after_prefix + c + close_tag.len())
             .unwrap_or(raw.len());
         blank_range(&mut out, start, end);
         search_from = end;
@@ -211,10 +218,17 @@ pub fn blank_unaddressed_spans(text: &str, include_code_and_blockquotes: bool) -
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
+fn is_at_sign(ch: char) -> bool {
+    ch == '@' || ch == '\u{FF20}'
+}
+
 fn is_mention_prefix_boundary(prev: Option<char>) -> bool {
     match prev {
         None => true,
-        Some(c) => !c.is_alphanumeric() && !matches!(c, '_' | '.' | '@' | '/' | '=' | '#'),
+        Some(c) => {
+            !c.is_ascii_alphanumeric()
+                && !matches!(c, '_' | '-' | '.' | '@' | '\u{FF20}' | '/' | '=' | '#')
+        }
     }
 }
 
@@ -222,17 +236,14 @@ fn is_strong_end(after: &str, reply_mode: bool) -> bool {
     let Some(first) = after.chars().next() else {
         return true;
     };
-    if reply_mode {
-        return !first.is_alphanumeric() && first != '_';
-    }
-    if first.is_whitespace() || matches!(first, ',' | ':' | ';' | '!' | '?' | ')') {
-        return true;
-    }
     if first == '.' {
         let next = after[first.len_utf8()..].chars().next();
         return next.is_none_or(char::is_whitespace);
     }
-    false
+    if reply_mode {
+        return !first.is_ascii_alphanumeric() && first != '_' && first != '-';
+    }
+    first.is_whitespace() || matches!(first, ',' | ':' | ';' | '!' | '?' | ')' | ']')
 }
 
 fn is_cjk_or_fullwidth_glued_end(after: &str) -> bool {
@@ -249,6 +260,7 @@ fn is_cjk_or_fullwidth_glued_end(after: &str) -> bool {
             | '\u{FF01}'
             | '\u{FF1F}'
             | '\u{FF09}'
+            | '\u{3011}'
             | '\u{3040}'..='\u{30FF}'
             | '\u{3400}'..='\u{4DBF}'
             | '\u{4E00}'..='\u{9FFF}'
@@ -305,7 +317,7 @@ pub fn parse_group_mentions(
 
     let char_indices: Vec<(usize, char)> = masked.char_indices().collect();
     for (idx, &(byte_start, ch)) in char_indices.iter().enumerate() {
-        if ch != '@' {
+        if !is_at_sign(ch) {
             continue;
         }
         let prev_end = mentions.last().map(|m| m.byte_end);
@@ -328,7 +340,8 @@ pub fn parse_group_mentions(
         }
 
         let leading = leading_end.is_some_and(|end| is_leading_gap(&masked[end..byte_start]));
-        let rest = &masked[byte_start + 1..];
+        let after_at = byte_start + ch.len_utf8();
+        let rest = &masked[after_at..];
 
         let mut longest_spelled = 0usize;
         let mut strong_len: Option<usize> = None;
@@ -338,42 +351,52 @@ pub fn parse_group_mentions(
 
         for member in members {
             let name = member.name.trim();
-            let Some(consumed) = starts_with_folded(rest, name) else {
-                continue;
-            };
-            longest_spelled = longest_spelled.max(consumed);
-            let after = &rest[consumed..];
-            if is_strong_end(after, is_bot_reply) {
-                match strong_len {
-                    None => {
-                        strong_len = Some(consumed);
-                        strong_ids.push(member.id.clone());
-                    }
-                    Some(cur) if consumed > cur => {
-                        strong_len = Some(consumed);
-                        strong_ids.clear();
-                        strong_ids.push(member.id.clone());
-                    }
-                    Some(cur) if consumed == cur && !strong_ids.contains(&member.id) => {
-                        strong_ids.push(member.id.clone());
-                    }
-                    _ => {}
+            let slug = member
+                .slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(name));
+            for alias in std::iter::once(name).chain(slug) {
+                if alias.is_empty() {
+                    continue;
                 }
-            } else if consumed >= longest_spelled && is_cjk_or_fullwidth_glued_end(after) {
-                match glued_len {
-                    None => {
-                        glued_len = Some(consumed);
-                        glued_ids.push(member.id.clone());
+                let Some(consumed) = starts_with_folded(rest, alias) else {
+                    continue;
+                };
+                longest_spelled = longest_spelled.max(consumed);
+                let after = &rest[consumed..];
+                if is_strong_end(after, is_bot_reply) {
+                    match strong_len {
+                        None => {
+                            strong_len = Some(consumed);
+                            strong_ids.push(member.id.clone());
+                        }
+                        Some(cur) if consumed > cur => {
+                            strong_len = Some(consumed);
+                            strong_ids.clear();
+                            strong_ids.push(member.id.clone());
+                        }
+                        Some(cur) if consumed == cur && !strong_ids.contains(&member.id) => {
+                            strong_ids.push(member.id.clone());
+                        }
+                        _ => {}
                     }
-                    Some(cur) if consumed > cur => {
-                        glued_len = Some(consumed);
-                        glued_ids.clear();
-                        glued_ids.push(member.id.clone());
+                } else if consumed >= longest_spelled && is_cjk_or_fullwidth_glued_end(after) {
+                    match glued_len {
+                        None => {
+                            glued_len = Some(consumed);
+                            glued_ids.push(member.id.clone());
+                        }
+                        Some(cur) if consumed > cur => {
+                            glued_len = Some(consumed);
+                            glued_ids.clear();
+                            glued_ids.push(member.id.clone());
+                        }
+                        Some(cur) if consumed == cur && !glued_ids.contains(&member.id) => {
+                            glued_ids.push(member.id.clone());
+                        }
+                        _ => {}
                     }
-                    Some(cur) if consumed == cur && !glued_ids.contains(&member.id) => {
-                        glued_ids.push(member.id.clone());
-                    }
-                    _ => {}
                 }
             }
         }
@@ -401,7 +424,7 @@ pub fn parse_group_mentions(
         let mention = if let (Some(b_len), None) = (broadcast_len, best_len) {
             ParsedGroupMention {
                 byte_start,
-                byte_end: byte_start + 1 + b_len,
+                byte_end: after_at + b_len,
                 leading,
                 kind: MentionMatch::Everyone,
             }
@@ -414,20 +437,20 @@ pub fn parse_group_mentions(
             };
             ParsedGroupMention {
                 byte_start,
-                byte_end: byte_start + 1 + m_len,
+                byte_end: after_at + m_len,
                 leading,
                 kind,
             }
         } else {
             let token_len = rest
-                .find(|c: char| c.is_whitespace() || c == '@')
+                .find(|c: char| c.is_whitespace() || is_at_sign(c))
                 .unwrap_or(rest.len());
-            let unknown_word = raw_text[byte_start + 1..byte_start + 1 + token_len]
+            let unknown_word = raw_text[after_at..after_at + token_len]
                 .trim_end_matches([',', ':', ';', '!', '?', ')', '，', '、', '：', '！', '？'])
                 .to_string();
             ParsedGroupMention {
                 byte_start,
-                byte_end: byte_start + 1 + token_len,
+                byte_end: after_at + token_len,
                 leading,
                 kind: MentionMatch::Unknown(unknown_word),
             }
@@ -481,7 +504,8 @@ fn detect_compact_command(
     }
 
     let tail = &raw_text[cursor..];
-    let after_cmd = tail.strip_prefix("/compact")?;
+    let cmd_len = starts_with_folded(tail, "/compact")?;
+    let after_cmd = &tail[cmd_len..];
     if let Some(first) = after_cmd.chars().next() {
         if !first.is_whitespace() {
             return None;
@@ -551,18 +575,27 @@ pub fn resolve_owner_post_reach(
         });
     }
 
+    let is_compact = compact.is_some();
     let fallback = match reply_mode {
         BotGroupReplyMode::All => members.iter().map(|m| m.id.clone()).collect(),
         BotGroupReplyMode::Bot { bot_id } => {
             if members.iter().any(|m| &m.id == bot_id) {
                 vec![bot_id.clone()]
+            } else if is_compact {
+                members.iter().map(|m| m.id.clone()).collect()
             } else {
                 return Err(
                     "当前群默认回复的数字员工已不在群内，请切换默认回复策略或使用 @点名".into(),
                 );
             }
         }
-        BotGroupReplyMode::Mentions => Vec::new(),
+        BotGroupReplyMode::Mentions => {
+            if is_compact {
+                members.iter().map(|m| m.id.clone()).collect()
+            } else {
+                Vec::new()
+            }
+        }
     };
 
     Ok(OwnerPostReach {
@@ -655,18 +688,22 @@ mod tests {
             NamedMember {
                 id: "bot_a".into(),
                 name: "小萌".into(),
+                slug: Some("xiaomeng".into()),
             },
             NamedMember {
                 id: "bot_b".into(),
                 name: "邮件管家".into(),
+                slug: Some("mail-keeper".into()),
             },
             NamedMember {
                 id: "bot_c".into(),
                 name: "Sage".into(),
+                slug: Some("sage".into()),
             },
             NamedMember {
                 id: "bot_d".into(),
                 name: "Sage Reviewer".into(),
+                slug: Some("sage-reviewer".into()),
             },
         ]
     }
@@ -682,6 +719,46 @@ mod tests {
         .unwrap();
         assert!(reach.addressed_explicitly);
         assert_eq!(reach.target_bot_ids, vec!["bot_a", "bot_b", "bot_d"]);
+
+        // CJK character immediately preceding `@` without whitespace
+        let glued_prefix = resolve_owner_post_reach(
+            "先看下架构，然后@小萌补测试",
+            &members,
+            &BotGroupReplyMode::Mentions,
+        )
+        .unwrap();
+        assert_eq!(glued_prefix.target_bot_ids, vec!["bot_a"]);
+    }
+
+    #[test]
+    fn supports_fullwidth_at_slug_and_short_broadcast_alias() {
+        let members = roster();
+        let fullwidth = resolve_owner_post_reach(
+            "＠小萌 请配合 ＠mail-keeper 和 @sage-reviewer 一起看下",
+            &members,
+            &BotGroupReplyMode::Mentions,
+        )
+        .unwrap();
+        assert!(fullwidth.addressed_explicitly);
+        assert_eq!(fullwidth.target_bot_ids, vec!["bot_a", "bot_b", "bot_d"]);
+
+        let short_all = resolve_owner_post_reach(
+            "＠全体 同步一下最新进展",
+            &members,
+            &BotGroupReplyMode::Mentions,
+        )
+        .unwrap();
+        assert!(short_all.addressed_explicitly);
+        assert_eq!(short_all.target_bot_ids.len(), 4);
+
+        // Email address must still not false-trigger slug match
+        let email = resolve_owner_post_reach(
+            "联系 foo@sage.com 不应误触 @Sage!",
+            &members,
+            &BotGroupReplyMode::Mentions,
+        )
+        .unwrap();
+        assert_eq!(email.target_bot_ids, vec!["bot_c"]);
     }
 
     #[test]
@@ -691,7 +768,7 @@ mod tests {
             "我看了 `@邮件管家` 的配置和 \"@小萌\" 的说明，以及文件 @/Users/test/@Sage/a.rs。\n\
                      ```ts\n// @Sage Reviewer\n```\n\
                      > @邮件管家 这是引用\n\
-                     <quoted_room_history>{\"text\":\"@小萌\"}</quoted_room_history>\n\
+                     <QUOTED_ROOM_HISTORY source=\"room\">{\"text\":\"@小萌\"}</QUOTED_ROOM_HISTORY>\n\
                      接下来请 @Sage 跟进验证。";
         let handoffs = extract_bot_reply_handoffs(reply, &members, "bot_a", &[]);
         assert_eq!(handoffs.len(), 1);
@@ -728,8 +805,12 @@ mod tests {
         .unwrap();
         assert_eq!(reach.target_bot_ids.len(), 4);
 
-        let handoffs =
-            extract_bot_reply_handoffs("@everyone @全体成员 大家都看下", &members, "bot_a", &[]);
+        let handoffs = extract_bot_reply_handoffs(
+            "@everyone @全体成员 @全体 大家都看下",
+            &members,
+            "bot_a",
+            &[],
+        );
         assert!(handoffs.is_empty());
     }
 
@@ -737,7 +818,7 @@ mod tests {
     fn parses_targeted_and_room_compact_commands() {
         let members = roster();
         let targeted = resolve_owner_post_reach(
-            "@小萌 @Sage /compact 保留接口契约结论",
+            "@小萌 ＠sage /compact 保留接口契约结论与 @邮件管家 的意见",
             &members,
             &BotGroupReplyMode::All,
         )
@@ -745,7 +826,27 @@ mod tests {
         assert_eq!(targeted.target_bot_ids, vec!["bot_a", "bot_c"]);
         assert_eq!(
             targeted.compact_command,
-            Some(Some("保留接口契约结论".to_string()))
+            Some(Some("保留接口契约结论与 @邮件管家 的意见".to_string()))
         );
+
+        // Bare `/compact` in Mentions mode compacts all room members
+        let room_compact = resolve_owner_post_reach(
+            "/compact 保留核心决策",
+            &members,
+            &BotGroupReplyMode::Mentions,
+        )
+        .unwrap();
+        assert_eq!(room_compact.target_bot_ids.len(), 4);
+        assert_eq!(
+            room_compact.compact_command,
+            Some(Some("保留核心决策".to_string()))
+        );
+
+        // `/compactNow` is not a compact command
+        let not_cmd =
+            resolve_owner_post_reach("/compactNow", &members, &BotGroupReplyMode::Mentions)
+                .unwrap();
+        assert_eq!(not_cmd.compact_command, None);
+        assert!(not_cmd.target_bot_ids.is_empty());
     }
 }

@@ -1098,6 +1098,8 @@ mod app_tests {
                 .set_home_conversation_id(&bot.id, "conv_bot")
                 .unwrap();
             app.state::<AppState>().update_settings_for_test(|s| {
+                s.default_models.chat.provider_id = provider.id.clone();
+                s.default_models.chat.model = "test-model".into();
                 s.providers = vec![provider];
                 s.chat_completion_notifications = false;
             });
@@ -1520,5 +1522,330 @@ mod app_tests {
         assert_eq!(peer_reply["receiptKind"], "work_reply");
         assert_eq!(peer_reply["replyKind"], "completed");
         assert_eq!(peer_reply["requestId"], peer_id);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn cross_device_automation_bot_pipeline_and_cli_sandbox_bot_send() {
+        use crate::{
+            automation::commands::{
+                automation_peer_bots, automation_run, automation_run_get, automation_save,
+            },
+            bots::{
+                tools::{append_tools, execute_bot_tool, BOT_SEND_TOOL},
+                types::BotCreateInput,
+                Bots,
+            },
+            chat::{
+                agent::loop_::tests::{test_provider, MockModelServer, MockResponse},
+                orchestration_queue::OrchestrationQueue,
+                repository::{repository, ConversationRepository},
+                storage::load_conversation,
+            },
+            host::{AppHandle, Manager},
+            state::{test_app_state, AppState},
+        };
+
+        async fn setup_host(
+            node: &TestPeerNode,
+            bot_name: &str,
+            replies: Vec<&str>,
+        ) -> (AppHandle, String, MockModelServer) {
+            let responses = replies
+                .into_iter()
+                .map(|r| {
+                    MockResponse::Sse(vec![
+                        json!({"choices":[{"delta":{"content":r},"finish_reason":"stop"}]})
+                            .to_string(),
+                        "[DONE]".into(),
+                    ])
+                })
+                .collect();
+            let model = MockModelServer::start(responses);
+            let provider = test_provider(&model.base_url);
+            let root = node.temp.path();
+            let app = AppHandle::new(root.join("app"));
+            app.manage(Arc::clone(&node.service));
+            app.manage(test_app_state());
+            app.manage(ConversationRepository::default());
+            app.manage(OrchestrationQueue::load(&root.join("queue")).unwrap());
+            app.manage(
+                crate::scheduled_tasks::ScheduledTasks::load(root.join("schedules")).unwrap(),
+            );
+            app.manage(Bots::load(root.join("bots")).unwrap());
+            app.manage(crate::app_mcp::KivioServer::default());
+
+            let bot = crate::bots::service(&app)
+                .store
+                .create_bot(BotCreateInput {
+                    name: bot_name.into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .0;
+            let chat = serde_json::from_value(json!({
+                "id": "conv_bot_home",
+                "title": bot.name,
+                "bot_id": bot.id,
+                "provider_id": provider.id,
+                "model": "test-model",
+                "messages": [],
+                "created_at": 1,
+                "updated_at": 1
+            }))
+            .unwrap();
+            repository(&app).create(&app, chat).await.unwrap();
+            crate::bots::service(&app)
+                .store
+                .set_home_conversation_id(&bot.id, "conv_bot_home")
+                .unwrap();
+            app.state::<AppState>().update_settings_for_test(|s| {
+                s.default_models.chat.provider_id = provider.id.clone();
+                s.default_models.chat.model = "test-model".into();
+                s.providers = vec![provider];
+                s.chat_completion_notifications = false;
+            });
+            let host = app.clone();
+            node.service
+                .set_action_dispatcher(Arc::new(move |link, payload| {
+                    let app = host.clone();
+                    Box::pin(async move {
+                        app.state::<crate::app_mcp::KivioServer>()
+                            .dispatch_incoming_peer_action(&app, link, payload)
+                            .await
+                    })
+                }));
+            crate::bots::peer::spawn_delivery_worker(app.clone());
+            (app, bot.id, model)
+        }
+
+        let host_a = spawn_peer_node("Windows-A", RelayTimingConfig::default()).await;
+        let host_b = spawn_peer_node("Mac-B", RelayTimingConfig::default()).await;
+        let (app_a, bot_a_id, _model_a) = setup_host(
+            &host_a,
+            "Analyst",
+            vec!["```json\n{\"summary\":\"Build 42 ready\",\"risk\":\"low\"}\n```"],
+        )
+        .await;
+        let (app_b, bot_b_id, _model_b) = setup_host(
+            &host_b,
+            "Deployer",
+            vec![
+                "Verified remote inline: Build 42 ready",
+                "Adopted handoff on Mac-B",
+                "Handled CLI bot_send on Mac-B",
+            ],
+        )
+        .await;
+
+        // Link Host A -> Host B with direct + Kivio Link tunnel subpath URL
+        let env_b = host_b.service.store().environment_id();
+        let invite = host_b
+            .service
+            .store()
+            .create_invite(
+                PeerAccessLevel::FullAccess,
+                None,
+                "Mac-B".into(),
+                None,
+                vec![host_b.base_url.clone(), host_b.subpath_url.clone()],
+            )
+            .unwrap();
+        host_a
+            .service
+            .store()
+            .link_peer(
+                PeerLinkCreateInput {
+                    url: host_b.base_url.clone(),
+                    alternate_urls: vec![host_b.subpath_url.clone()],
+                    pairing_code: invite.code,
+                    access: PeerAccessLevel::FullAccess,
+                    expected_environment_id: Some(env_b),
+                    expected_label: Some("Mac-B".into()),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+
+        // 1. `automation_peer_bots` discovers Host B and its Bot with metadata
+        let peer_bots = automation_peer_bots(app_a.clone()).await.unwrap();
+        assert_eq!(peer_bots["environments"][0]["environmentId"], json!(env_b));
+        assert_eq!(peer_bots["environments"][0]["status"], "reachable");
+        assert_eq!(peer_bots["environments"][0]["bots"][0]["id"], bot_b_id);
+        assert_eq!(peer_bots["environments"][0]["bots"][0]["name"], "Deployer");
+
+        // 2. Execute a multi-device Bot workflow on Host A without any UI:
+        //    Trigger -> Host A Analyst (inline JSON) -> Host B Deployer (inline) -> Host B Deployer (handoff)
+        let workflow: crate::automation::Automation = serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "id": "auto_cross_device",
+            "name": "Cross-device release",
+            "enabled": true,
+            "nodes": [
+                { "id": "trig", "type": "trigger.manual", "data": { "label": "Start" } },
+                {
+                    "id": "step_a",
+                    "type": "action.bot",
+                    "data": {
+                        "label": "Analyst",
+                        "bot": {
+                            "botId": bot_a_id,
+                            "mode": "inline",
+                            "prompt": "Check release readiness",
+                            "silenceOnNoUpdate": true,
+                            "outputFormat": "json",
+                            "outputSchema": "{\"summary\":\"\",\"risk\":\"\"}"
+                        }
+                    }
+                },
+                {
+                    "id": "step_b_inline",
+                    "type": "action.bot",
+                    "data": {
+                        "label": "Deployer Inline",
+                        "bot": {
+                            "botId": bot_b_id,
+                            "environmentId": env_b.to_string(),
+                            "environmentLabel": "Mac-B",
+                            "botName": "Deployer",
+                            "mode": "inline",
+                            "prompt": "Verify on Mac: {{json.summary}} (risk={{json.risk}})"
+                        }
+                    }
+                },
+                {
+                    "id": "step_b_handoff",
+                    "type": "action.bot",
+                    "data": {
+                        "label": "Deployer Handoff",
+                        "bot": {
+                            "botId": bot_b_id,
+                            "environmentId": env_b.to_string(),
+                            "mode": "handoff",
+                            "subject": "Final release follow-up",
+                            "prompt": "Follow up after verification: {{output}}"
+                        }
+                    }
+                }
+            ],
+            "edges": [
+                { "id": "e1", "source": "trig", "target": "step_a" },
+                { "id": "e2", "source": "step_a", "target": "step_b_inline" },
+                { "id": "e3", "source": "step_b_inline", "target": "step_b_handoff" }
+            ]
+        }))
+        .unwrap();
+        let saved = automation_save(app_a.clone(), workflow).unwrap();
+        let started = automation_run(app_a.clone(), saved.id.clone(), None).unwrap();
+
+        let completed_run = tokio::time::timeout(Duration::from_secs(25), async {
+            loop {
+                let run =
+                    automation_run_get(app_a.clone(), saved.id.clone(), started.run_id.clone())
+                        .await
+                        .unwrap();
+                if run.status != "running" {
+                    return run;
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(completed_run.status, "success", "{:?}", completed_run.error);
+        assert_eq!(completed_run.nodes.len(), 4);
+        assert_eq!(
+            completed_run.nodes[1].result.as_ref().unwrap().json["summary"],
+            "Build 42 ready"
+        );
+        assert_eq!(
+            completed_run.nodes[2].result.as_ref().unwrap().text,
+            "Verified remote inline: Build 42 ready"
+        );
+
+        // Verify the remote handoff arrived in Host B's Bot Home Chat
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let conv_b = load_conversation(&app_b, "conv_bot_home").unwrap();
+                if conv_b.messages.iter().any(|m| {
+                    m.role == "user"
+                        && m.content.contains(
+                            "Follow up after verification: Verified remote inline: Build 42 ready",
+                        )
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 3. Verify external CLI Bot with default `workspace-write` sandbox AND read-only `plan` guard!
+        let cli_topic: crate::chat::Conversation = serde_json::from_value(json!({
+            "id": "conv_cli_bot",
+            "title": "CLI Topic",
+            "bot_id": bot_a_id,
+            "provider_id": "",
+            "model": "",
+            "agent_runtime": {
+                "kind": "external",
+                "externalAgentId": "codex",
+                "externalSandbox": "workspace-write"
+            },
+            "messages": [],
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap();
+        repository(&app_a).create(&app_a, cli_topic).await.unwrap();
+
+        let mut cli_tools = Vec::new();
+        append_tools(&app_a, "conv_cli_bot", false, &mut cli_tools);
+        let cli_send_tool = cli_tools.iter().find(|t| t.name == BOT_SEND_TOOL).unwrap();
+        assert!(
+            cli_send_tool.input_schema["properties"]
+                .get("environment_id")
+                .is_some(),
+            "writable external CLI Bot must expose environment_id for cross-device bot_send"
+        );
+        let cli_receipt = execute_bot_tool(
+            &app_a,
+            "conv_cli_bot",
+            BOT_SEND_TOOL,
+            &json!({
+                "action": "send",
+                "environment_id": env_b,
+                "to": bot_b_id,
+                "purpose": "question",
+                "subject": "CLI cross-device ping",
+                "body": "Status check from workspace-write CLI Bot",
+                "operation_key": "cli-sandbox-cross-1"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cli_receipt["status"], "pending");
+
+        // Read-only `plan` external CLI sandbox MUST still be blocked from cross-device bot_send!
+        repository(&app_a)
+            .mutate(&app_a, "conv_cli_bot", |c| {
+                c.agent_runtime.external_sandbox = Some("plan".into());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let ro_err = execute_bot_tool(
+            &app_a,
+            "conv_cli_bot",
+            BOT_SEND_TOOL,
+            &json!({
+                "action": "list",
+                "environment_id": env_b
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(ro_err.contains("跨设备发信权限"));
     }
 }

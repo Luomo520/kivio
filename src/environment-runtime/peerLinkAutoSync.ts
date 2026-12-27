@@ -64,14 +64,28 @@ export function hasHealthyFullAccessLink(
   )
 }
 
+export function isKivioLinkTunnelUrl(raw: string): boolean {
+  try {
+    return new URL(raw.trim()).pathname.includes('/kivio-link/t/')
+  } catch {
+    return false
+  }
+}
+
 /**
  * Filters & normalizes candidate peer URLs to match `kivio_work::peer_handoff::normalize_peer_base_url`:
  * allows `https://`, or `http://` strictly on loopback or Tailscale hosts, with no userinfo/query/hash.
  */
 export function selectValidPeerUrls(
   rawUrls: readonly (string | null | undefined)[],
-  options?: { readonly preferNonLoopback?: boolean; readonly excludeLoopback?: boolean },
+  options?: {
+    readonly preferNonLoopback?: boolean
+    readonly excludeLoopback?: boolean
+    readonly preferDirectOverRelay?: boolean
+  },
 ): string[] {
+  const directNonLoopback: string[] = []
+  const relayNonLoopback: string[] = []
   const nonLoopback: string[] = []
   const loopback: string[] = []
   const seen = new Set<string>()
@@ -97,11 +111,44 @@ export function selectValidPeerUrls(
     seen.add(normalized)
     if (options?.preferNonLoopback && isLoop) {
       loopback.push(normalized)
+    } else if (options?.preferDirectOverRelay && !isLoop) {
+      if (parsed.pathname.includes('/kivio-link/t/')) {
+        relayNonLoopback.push(normalized)
+      } else {
+        directNonLoopback.push(normalized)
+      }
     } else {
       nonLoopback.push(normalized)
     }
   }
+  if (options?.preferDirectOverRelay) {
+    return [...directNonLoopback, ...relayNonLoopback, ...nonLoopback, ...loopback]
+  }
   return [...nonLoopback, ...loopback]
+}
+
+function getEligibleRemoteFullEndpoint(
+  registry: EnvironmentRegistry,
+  environmentId: EnvironmentId,
+): { environmentId: EnvironmentId; label: string; session: EnvironmentRpcSession; generation: number } | null {
+  const snapshot = registry.getSnapshot()
+  if (environmentId === snapshot.primaryLocalEnvironmentId && registry.isEmbeddedPrimaryLocal(environmentId)) {
+    return null
+  }
+  const entry = snapshot.entries.find(item => item.target.environmentId === environmentId)
+  if (!entry?.enabled) return null
+  const state = snapshot.states[environmentId]
+  if (state?.phase !== 'connected') return null
+  const session = registry.getSupervisor(environmentId)?.getSession()
+  if (!session || !matchesTarget(environmentId, session)) return null
+  // Strict security gate: NEVER auto-sync for session_basic, scoped, or unverified sessions.
+  if (session.getSessionTier?.() !== 'owner_full_device') return null
+  return {
+    environmentId,
+    label: entry.target.label || environmentId,
+    session,
+    generation: state.generation,
+  }
 }
 
 function getEligibleOwnerFullSession(
@@ -111,26 +158,20 @@ function getEligibleOwnerFullSession(
   const snapshot = registry.getSnapshot()
   const primaryLocalId = snapshot.primaryLocalEnvironmentId
   if (!primaryLocalId || !registry.isEmbeddedPrimaryLocal(primaryLocalId)) return null
-  if (environmentId === primaryLocalId) return null
-
-  const entry = snapshot.entries.find(item => item.target.environmentId === environmentId)
-  if (!entry?.enabled) return null
-  const state = snapshot.states[environmentId]
-  if (state?.phase !== 'connected') return null
-
-  const session = registry.getSupervisor(environmentId)?.getSession()
-  if (!session || !matchesTarget(environmentId, session)) return null
-  // Strict security gate: NEVER auto-sync for session_basic, scoped, or unverified sessions.
-  if (session.getSessionTier?.() !== 'owner_full_device') return null
-
+  const remote = getEligibleRemoteFullEndpoint(registry, environmentId)
+  if (!remote) return null
   const primaryEntry = snapshot.entries.find(item => item.target.environmentId === primaryLocalId)
   return {
     primaryLocalId,
     primaryLabel: primaryEntry?.target.label || 'Primary Host',
-    remoteLabel: entry.target.label || environmentId,
-    session,
-    generation: state.generation,
+    remoteLabel: remote.label,
+    session: remote.session,
+    generation: remote.generation,
   }
+}
+
+function canonicalPairKey(a: EnvironmentId, b: EnvironmentId): string {
+  return a < b ? `${a}::${b}` : `${b}::${a}`
 }
 
 class PeerLinkAutoSyncCoordinator {
@@ -138,6 +179,9 @@ class PeerLinkAutoSyncCoordinator {
     EnvironmentId,
     { readonly promise: Promise<PeerAutoSyncStatus>; readonly forced: boolean }
   >()
+  private readonly pairInflight = new Map<string, Promise<boolean>>()
+  private readonly syncedRemotePairs = new Map<string, string>()
+  private readonly failedRemotePairs = new Map<string, { generationKey: string; count: number }>()
   private readonly pausedByUser = new Set<EnvironmentId>()
   private readonly statuses = new Map<EnvironmentId, PeerAutoSyncStatus>()
   private readonly syncedGeneration = new Map<EnvironmentId, number>()
@@ -196,6 +240,11 @@ class PeerLinkAutoSyncCoordinator {
     this.syncedGeneration.delete(environmentId)
     this.failedAttempts.delete(environmentId)
     this.deferredDirectionB.delete(environmentId)
+    for (const key of [...this.syncedRemotePairs.keys()]) {
+      if (key.startsWith(`${environmentId}::`) || key.endsWith(`::${environmentId}`)) {
+        this.syncedRemotePairs.delete(key)
+      }
+    }
     this.clearTimer(environmentId)
     this.setStatus(environmentId, { phase: 'paused', attempts: 0 })
   }
@@ -210,6 +259,8 @@ class PeerLinkAutoSyncCoordinator {
     this.syncedGeneration.clear()
     this.failedAttempts.clear()
     this.deferredDirectionB.clear()
+    this.syncedRemotePairs.clear()
+    this.failedRemotePairs.clear()
     this.snapshotCache = EMPTY_STATUS_MAP
     this.emit()
   }
@@ -220,20 +271,26 @@ class PeerLinkAutoSyncCoordinator {
 
   start(registry: EnvironmentRegistry, options: PeerLinkAutoSyncOptions = {}): () => void {
     const isDesktop = options.isDesktopRuntime ?? safeIsTauriRuntime
-    if (!isDesktop()) return () => {}
 
     let disposed = false
     const scan = () => {
       if (disposed) return
       const snapshot = registry.getSnapshot()
       const primaryLocalId = snapshot.primaryLocalEnvironmentId
-      if (!primaryLocalId || !registry.isEmbeddedPrimaryLocal(primaryLocalId)) return
+      const hasEmbeddedLocal = Boolean(
+        isDesktop() && primaryLocalId && registry.isEmbeddedPrimaryLocal(primaryLocalId),
+      )
 
+      const eligibleRemotes: Array<NonNullable<ReturnType<typeof getEligibleRemoteFullEndpoint>>> = []
       for (const entry of snapshot.entries) {
         const envId = entry.target.environmentId
-        if (envId === primaryLocalId) continue
+        if (hasEmbeddedLocal && envId === primaryLocalId) continue
         if (this.pausedByUser.has(envId)) continue
 
+        const remote = getEligibleRemoteFullEndpoint(registry, envId)
+        if (remote) eligibleRemotes.push(remote)
+
+        if (!hasEmbeddedLocal) continue
         const eligible = getEligibleOwnerFullSession(registry, envId)
         if (!eligible) continue
 
@@ -249,6 +306,27 @@ class PeerLinkAutoSyncCoordinator {
 
         void this.sync(registry, envId, { ...options, isDesktopRuntime: isDesktop, force: false })
       }
+
+      // Full-mesh peer auto-sync across multiple connected OwnerFullDevice remote hosts (B <-> C)
+      if (eligibleRemotes.length >= 2) {
+        const maxAttempts = (options.backoffMs ?? DEFAULT_BACKOFF_MS).length
+        for (let i = 0; i < eligibleRemotes.length; i += 1) {
+          for (let j = i + 1; j < eligibleRemotes.length; j += 1) {
+            const left = eligibleRemotes[i]
+            const right = eligibleRemotes[j]
+            const pairKey = canonicalPairKey(left.environmentId, right.environmentId)
+            const genKey =
+              left.environmentId < right.environmentId
+                ? `${left.generation}:${right.generation}`
+                : `${right.generation}:${left.generation}`
+            if (this.syncedRemotePairs.get(pairKey) === genKey) continue
+            if (this.pairInflight.has(pairKey)) continue
+            const prior = this.failedRemotePairs.get(pairKey)
+            if (prior && prior.generationKey === genKey && prior.count >= maxAttempts) continue
+            void this.syncRemotePair(registry, left.environmentId, right.environmentId, options).catch(() => {})
+          }
+        }
+      }
     }
 
     const unsubscribe = registry.subscribe(scan)
@@ -257,35 +335,37 @@ class PeerLinkAutoSyncCoordinator {
     })
     let prevTunnelConnected = false
     let unsubHost: (() => void) | undefined
-    void hostKivioLinkApi
-      .subscribeChanged((snap) => {
-        if (disposed) return
-        const transitionedToConnected = snap.tunnelConnected && !prevTunnelConnected
-        prevTunnelConnected = snap.tunnelConnected
-        if (!snap.tunnelConnected) return
-        let shouldScan = false
-        if (this.deferredDirectionB.size > 0) {
-          this.deferredDirectionB.clear()
-          shouldScan = true
-        }
-        if (transitionedToConnected) {
-          for (const [envId, status] of this.statuses) {
-            if (status.phase === 'error' && !this.pausedByUser.has(envId)) {
-              this.failedAttempts.delete(envId)
-              this.clearTimer(envId)
-              shouldScan = true
+    if (isDesktop()) {
+      void hostKivioLinkApi
+        .subscribeChanged((snap) => {
+          if (disposed) return
+          const transitionedToConnected = snap.tunnelConnected && !prevTunnelConnected
+          prevTunnelConnected = snap.tunnelConnected
+          if (!snap.tunnelConnected) return
+          let shouldScan = false
+          if (this.deferredDirectionB.size > 0) {
+            this.deferredDirectionB.clear()
+            shouldScan = true
+          }
+          if (transitionedToConnected) {
+            for (const [envId, status] of this.statuses) {
+              if (status.phase === 'error' && !this.pausedByUser.has(envId)) {
+                this.failedAttempts.delete(envId)
+                this.clearTimer(envId)
+                shouldScan = true
+              }
             }
           }
-        }
-        if (shouldScan) {
-          scan()
-        }
-      })
-      .then((fn) => {
-        if (disposed) fn()
-        else unsubHost = fn
-      })
-      .catch(() => {})
+          if (shouldScan) {
+            scan()
+          }
+        })
+        .then((fn) => {
+          if (disposed) fn()
+          else unsubHost = fn
+        })
+        .catch(() => {})
+    }
     scan()
     return () => {
       disposed = true
@@ -296,6 +376,126 @@ class PeerLinkAutoSyncCoordinator {
       for (const timer of this.retryTimers.values()) clearTimeout(timer)
       this.retryTimers.clear()
     }
+  }
+
+  async syncRemotePair(
+    registry: EnvironmentRegistry,
+    leftId: EnvironmentId,
+    rightId: EnvironmentId,
+    options: PeerLinkAutoSyncOptions & { readonly force?: boolean } = {},
+  ): Promise<boolean> {
+    if (leftId === rightId) return false
+    const isDesktop = options.isDesktopRuntime ?? safeIsTauriRuntime
+    const primaryLocalId = registry.getSnapshot().primaryLocalEnvironmentId
+    if (isDesktop() && primaryLocalId && registry.isEmbeddedPrimaryLocal(primaryLocalId)) {
+      if (leftId === primaryLocalId) {
+        const res = await this.sync(registry, rightId, options)
+        return res.phase === 'synced'
+      }
+      if (rightId === primaryLocalId) {
+        const res = await this.sync(registry, leftId, options)
+        return res.phase === 'synced'
+      }
+    }
+
+    const pairKey = canonicalPairKey(leftId, rightId)
+    const inflight = this.pairInflight.get(pairKey)
+    if (inflight && !options.force) return inflight
+
+    if (!options.force && (this.pausedByUser.has(leftId) || this.pausedByUser.has(rightId))) {
+      return false
+    }
+
+    const left = getEligibleRemoteFullEndpoint(registry, leftId)
+    const right = getEligibleRemoteFullEndpoint(registry, rightId)
+    if (!left || !right) {
+      if (options.force) throw new Error('两台目标设备需同时处于全权在线连接状态才能建立后台直连')
+      return false
+    }
+    const genKey =
+      left.environmentId < right.environmentId
+        ? `${left.generation}:${right.generation}`
+        : `${right.generation}:${left.generation}`
+    const capturedEpoch = this.epoch
+    const now = options.now ?? Date.now
+
+    const task = (async (): Promise<boolean> => {
+      try {
+        const [leftList, rightList] = await Promise.all([
+          left.session.invokeRpc<PeerSettingsSnapshot>('kivio_peer_settings', { action: { action: 'list' } }),
+          right.session.invokeRpc<PeerSettingsSnapshot>('kivio_peer_settings', { action: { action: 'list' } }),
+        ])
+        if (this.epoch !== capturedEpoch) return false
+        const currentNow = now()
+        const leftHasRight = hasHealthyFullAccessLink(leftList, right.environmentId, currentNow)
+        const rightHasLeft = hasHealthyFullAccessLink(rightList, left.environmentId, currentNow)
+
+        let complete = true
+        const linkOneDirection = async (
+          from: NonNullable<ReturnType<typeof getEligibleRemoteFullEndpoint>>,
+          to: NonNullable<ReturnType<typeof getEligibleRemoteFullEndpoint>>,
+        ) => {
+          const invite = await to.session.invokeRpc<PeerInvitationInfo>(
+            'kivio_peer_settings',
+            { action: { action: 'invite', access: 'full_access' } },
+            { commandId: generateRpcCommandId() },
+          )
+          if (this.epoch !== capturedEpoch) return
+          const urls = selectValidPeerUrls(
+            [
+              to.session.prepared.tlsFingerprint ? null : to.session.prepared.httpBaseUrl,
+              ...(invite.urls ?? []),
+            ],
+            { excludeLoopback: true, preferDirectOverRelay: true },
+          )
+          if (!urls.length) {
+            complete = false
+            if (options.force) {
+              throw new Error(`目标设备「${to.label}」尚无可供其他设备访问的直连或 Kivio Link 地址`)
+            }
+            return
+          }
+          await from.session.invokeRpc(
+            'kivio_peer_settings',
+            {
+              action: {
+                action: 'link',
+                url: urls[0],
+                ...(urls.length > 1 ? { alternate_urls: urls.slice(1) } : {}),
+                pairing_code: invite.invitation,
+                access: 'full_access',
+                expected_environment_id: to.environmentId,
+                expected_label: invite.label || to.label,
+              },
+            },
+            { commandId: generateRpcCommandId() },
+          )
+        }
+
+        if (!leftHasRight) await linkOneDirection(left, right)
+        if (!rightHasLeft) await linkOneDirection(right, left)
+
+        if (complete && this.epoch === capturedEpoch) {
+          this.syncedRemotePairs.set(pairKey, genKey)
+          this.failedRemotePairs.delete(pairKey)
+          return true
+        }
+        return false
+      } catch (err) {
+        const prior = this.failedRemotePairs.get(pairKey)
+        const count = prior && prior.generationKey === genKey ? prior.count + 1 : 1
+        this.failedRemotePairs.set(pairKey, { generationKey: genKey, count })
+        if (options.force) throw err
+        return false
+      }
+    })().finally(() => {
+      if (this.pairInflight.get(pairKey) === task) {
+        this.pairInflight.delete(pairKey)
+      }
+    })
+
+    this.pairInflight.set(pairKey, task)
+    return task
   }
 
   async sync(
@@ -371,7 +571,7 @@ class PeerLinkAutoSyncCoordinator {
         let directionBError: string | null = null
         let directionBDeferred = false
 
-        // Direction A: PrimaryLocal -> Remote
+        // Direction A: PrimaryLocal -> Remote (direct routes first, Kivio Link tunnel fallback)
         if (!localHasRemote) {
           try {
             const remoteInvite = await session.invokeRpc<PeerInvitationInfo>(
@@ -385,7 +585,7 @@ class PeerLinkAutoSyncCoordinator {
                 session.prepared.tlsFingerprint ? null : session.prepared.httpBaseUrl,
                 ...(remoteInvite.urls ?? []),
               ],
-              { preferNonLoopback: true },
+              { preferNonLoopback: true, preferDirectOverRelay: true },
             )
             if (!urls.length) {
               throw new Error('No valid reachable peer URL for remote host')
@@ -421,6 +621,7 @@ class PeerLinkAutoSyncCoordinator {
             if (this.isCancelled(environmentId, capturedEpoch, capturedEnvGen)) return abortedStatus()
             const urls = selectValidPeerUrls(localInvite.urls ?? [], {
               excludeLoopback: true,
+              preferDirectOverRelay: true,
             })
             if (!urls.length) {
               this.deferredDirectionB.add(environmentId)
@@ -519,6 +720,7 @@ class PeerLinkAutoSyncCoordinator {
 
   resetForTest(): void {
     this.inflight.clear()
+    this.pairInflight.clear()
     this.resetForAccountChange()
   }
 }
@@ -542,6 +744,19 @@ export function syncPeerLinkForEnvironment(
   options?: PeerLinkAutoSyncOptions & { readonly force?: boolean; readonly registry?: EnvironmentRegistry },
 ): Promise<PeerAutoSyncStatus> {
   return sharedCoordinator.sync(options?.registry ?? getSharedEnvironmentRegistry(), environmentId, options)
+}
+
+export function syncPeerLinkBetweenEnvironments(
+  sourceEnvironmentId: EnvironmentId,
+  targetEnvironmentId: EnvironmentId,
+  options?: PeerLinkAutoSyncOptions & { readonly force?: boolean; readonly registry?: EnvironmentRegistry },
+): Promise<boolean> {
+  return sharedCoordinator.syncRemotePair(
+    options?.registry ?? getSharedEnvironmentRegistry(),
+    sourceEnvironmentId,
+    targetEnvironmentId,
+    options,
+  )
 }
 
 export function markPeerEnvironmentUnlinked(environmentId: EnvironmentId): void {

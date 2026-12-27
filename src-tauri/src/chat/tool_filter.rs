@@ -64,8 +64,22 @@ pub fn filter_tools_for_agent(
         if tool.source == "native"
             && (tool.name == "ask_user"
                 || tool.name == "wait"
+                || tool.name == "save_assistant"
+                || tool.name == crate::chat::code_exec::CODE_EXEC_NAME
                 || tool.name == "todo"
                 || tool.name.starts_with("todo_"))
+        {
+            return false;
+        }
+        // Implicit default subagents (e.g. `general` with `tools: None`) focus purely on
+        // coding, shell, and research; host configuration, workflow DAGs, and main-chat
+        // HTML cards require an explicit role `tools: [...]` allowlist.
+        if def.tools.is_none()
+            && tool.source == "native"
+            && matches!(
+                tool.name.as_str(),
+                "automation" | "html_render" | "html_preview" | "kivio_inspect" | "kivio_configure"
+            )
         {
             return false;
         }
@@ -151,21 +165,44 @@ mod tests {
     }
 
     #[test]
-    fn default_keeps_enabled_tools_but_not_ask_user_or_todos() {
+    fn default_keeps_enabled_tools_but_not_ask_user_todos_or_host_admin_tools() {
         let mut tools = catalog();
+        tools.extend([
+            tool("native", "automation"),
+            tool("native", "kivio_configure"),
+            tool("native", "html_render"),
+        ]);
         filter_tools_for_agent(&mut tools, &definition(None, None), 1, 2);
         assert_eq!(
             names(&tools),
             ["read", "write", "bash", "task", "skill", "research", "remote", "custom"]
         );
+
+        // Explicit custom agent frontmatter `tools: [...]` can still opt into host inspection.
+        let mut explicit = vec![
+            tool("native", "read"),
+            tool("native", "kivio_inspect"),
+            tool("native", "kivio_configure"),
+        ];
+        filter_tools_for_agent(
+            &mut explicit,
+            &definition(Some(&["read", "kivio_inspect"]), None),
+            1,
+            2,
+        );
+        assert_eq!(names(&explicit), ["read", "kivio_inspect"]);
     }
 
     #[test]
     fn explicit_allowlist_keeps_skill_tools() {
         let mut tools = catalog();
+        tools.push(tool("native", "code_exec"));
         filter_tools_for_agent(
             &mut tools,
-            &definition(Some(&["read", "bash", "ask_user", "todo_write"]), None),
+            &definition(
+                Some(&["read", "bash", "ask_user", "todo_write", "code_exec"]),
+                None,
+            ),
             1,
             2,
         );

@@ -5,6 +5,7 @@ import { IconButton } from '../../../components/Button'
 import { useT } from '../../../components/i18n'
 import { BotAvatar, resolveBotByRef, useBotsSnapshot } from '../../public/bots'
 import { catalogEntry, nodeSummary, nodeVisualTone } from '../nodeCatalog'
+import { useAutomationBotDirectory } from '../useAutomationBotDirectory'
 import {
   AGENT_SLOTS,
   agentSlotLabel,
@@ -168,18 +169,18 @@ function StatusBadge({ status }: { status: NodeRunStatus }) {
 export function FlowNode({ id, data, selected, type }: NodeProps<AutomationRfNode>) {
   const t = useT()
   const { bots } = useBotsSnapshot()
+  const { resolveBot } = useAutomationBotDirectory({ active: type === 'action.bot' })
   const trigger = isTriggerType(type ?? '')
   const branching = isIfType(type ?? '') || isSwitchType(type ?? '')
   const handles = branchHandles(type ?? '', data)
   const attach = isAttachmentType(type ?? '')
   const agent = type === 'action.agent'
   const isBotNode = type === 'action.bot'
-  const botRefId = isBotNode
-    ? data.bot?.botId
-    : type === 'agent.runtime' && data.agent?.runtimeKind === 'bot'
-      ? data.agent.botId
-      : null
-  const activeBot = botRefId ? resolveBotByRef(bots, { id: botRefId, name: botRefId }) ?? null : null
+  const resolvedBotNode = isBotNode ? resolveBot(data.bot) : null
+  const slotBot = type === 'agent.runtime' && data.agent?.runtimeKind === 'bot' && data.agent.botId
+    ? resolveBotByRef(bots, { id: data.agent.botId, name: data.agent.botId }) ?? null
+    : null
+  const activeBot = resolvedBotNode ?? slotBot
   const entry = catalogEntry(type ?? '')
   const Icon = entry?.icon
   const tone = nodeVisualTone(type ?? '')
@@ -189,7 +190,10 @@ export function FlowNode({ id, data, selected, type }: NodeProps<AutomationRfNod
   const chrome = useContext(CanvasChromeContext)
   const taken = chrome.occupied.get(id)
   const filledSlots = chrome.occupiedSlots.get(id)
-  const summary = nodeSummary(type ?? '', data, t)
+  const enrichedData = isBotNode && resolvedBotNode?.isRemote && !data.bot?.environmentLabel && resolvedBotNode.environmentLabel
+    ? { ...data, bot: { ...data.bot!, environmentLabel: resolvedBotNode.environmentLabel } }
+    : data
+  const summary = nodeSummary(type ?? '', enrichedData, t)
   const displayTitle = data.label?.trim() || activeBot?.name || entry?.label(t) || ''
   return (
     <div

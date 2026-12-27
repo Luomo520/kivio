@@ -41,4 +41,33 @@ describe('knowledgeSearchHits', () => {
     expect(knowledgeSearchHits(record({ structured_content: { hits: [] } }))).toBeNull()
     expect(knowledgeSearchHits(record({}))).toBeNull()
   })
+
+  it('extracts hoisted knowledgeHits from code_exec records', () => {
+    const cite = 'kb:0123456789abcdef0123456789abcdef-1'
+    const hits = knowledgeSearchHits(
+      record({
+        tool_name: 'code_exec',
+        structured_content: {
+          type: 'code_exec',
+          knowledgeHits: [
+            { n: 1, citation: cite, kb_id: 'kb1', doc_id: 'doc1', doc_name: 'manual.pdf', heading_path: 'Sec 2', page: 4, score: 0.88, text: 'hoisted excerpt' },
+          ],
+        },
+      }),
+    )
+    expect(hits).toEqual([
+      {
+        n: 1,
+        citation: cite,
+        kbId: 'kb1',
+        docId: 'doc1',
+        docName: 'manual.pdf',
+        headingPath: 'Sec 2',
+        page: 4,
+        score: 0.88,
+        text: 'hoisted excerpt',
+      },
+    ])
+    expect(knowledgeSearchHits(record({ tool_name: 'code_exec', structured_content: { type: 'code_exec' } }))).toBeNull()
+  })
 })

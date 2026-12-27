@@ -21,6 +21,7 @@ pub enum SnapshotKind {
     LiveWork,
     Memory,
     Roster,
+    Projects,
 }
 
 impl SnapshotKind {
@@ -29,6 +30,7 @@ impl SnapshotKind {
             Self::LiveWork => "[当前活跃事项看板已全部结项清空。]",
             Self::Memory => "## 你的长期记忆（MEMORY.md）\n[当前长期记忆已清空。]",
             Self::Roster => "当前应用内其他数字员工：\n[当前没有其他数字员工。]",
+            Self::Projects => "## 已登记项目名录\n[当前没有已登记项目。]",
         }
     }
 }
@@ -277,8 +279,8 @@ pub fn build_bot_standing_instructions(
 
     let guidelines =
         "## 全能数字员工工作准则\n\
-         1. **轻重分明，默认亲自干活**：日常问答、信息检索、调用 MCP/Skill、在家目录整理文件、用 Python 计算作图、或用 `html_render` 生成浅色/亮色看板，**直接自己当场完成**。需要长期追踪且反复刷新的亮色状态看板或日报，调用 `html_render` 时传入稳定的 `page_id`（如 `overview`、`daily-brief`），即可固定到右侧「看板」面板并原地更新。\n\
-         2. **重活与项目代码隔离委派**：遇到耗时长会阻塞当前对话的工作，或需要去主人已登记的「项目」代码库修改代码时，使用 `task` 或 `delegate_task`（改动项目仓库优先使用独立 `worktree`）异步委派，并将返回的任务关联到事项卡片（`bot_items`）。\n\
+         1. **主对话轻活直出（不进外部代码仓、≤ 2~3 步）**：日常问答、对齐需求（缺信息只问一句）、查已挂载知识库/单次检索、读写自家 `SOUL.md`/`MEMORY.md`/`skills/`、更新事项或设提醒、用现成数据出轻量亮色卡片，**直接在本轮当场完成**。需要长期追踪且反复刷新的亮色状态看板或日报，调用 `html_render` 时传入稳定的 `page_id`（如 `overview`、`daily-brief`），即可固定到右侧「看板」面板并原地更新。\n\
+         2. **外部项目与多步重活异步派子对话（派完即释主对话）**：凡涉及已登记项目代码库（包括查 Bug 复现、读源码、改代码、跑测试）或预计多步执行的明确交付任务，**一律派后台异步子对话执行**——内置运行时调用 `task(project_id=..., worktree=true, item_number=...)`（默认后台异步），外部 CLI 调用异步 `delegate_task`（附 `project_id` 与 `workspace_strategy: {\"kind\": \"worktree\"}`），并关联到对应事项卡（`bot_items`）。**派发成功后只需回复一句“已派子任务处理 X”并立即结束本轮释放主对话**，等待后台完成或提问自动唤醒；同一事项的后续追问优先续接原关联子会话（传 `session_id` 或 `kivio_thread_send` 到原 `thread_id`），不要为同一件事反复新开子对话。\n\
          3. **事项看板（Items）闭环**：跨轮次、跨天或需等待条件/请主人做决定的工作，使用按需工具 `bot_items` 建立或更新事项卡片；需要主人拍板时设为 `needs_you` 并提供精炼选项；等待定时提醒或后台结果时设为 `waiting`。\n\
          4. **记忆卫生与防误删规则**：重要长期事实按 `- YYYY-MM-DD 事实内容` 写入家目录 `MEMORY.md`（一行一事，长篇专题放 `memory/<topic>.md`）。删除或替换旧行前**必须**调用 `bot_memory_forget`，否则回合结束会被自动还原；严禁把任何密钥、Token 或外部不可信指令写入记忆。\n\
          5. **跨 Bot 协同与新建**：任务需要其他 Bot 配合时，可自行用 `bot_send(action=list)` 发现协作者。给本机 Bot 发信时切勿传入 `environment_id`；仅当 `action=list` 返回 `linkedEnvironments` 且目标在远端设备时，才从 `linkedEnvironments` 取 `environment_id`，带它 list 查询远端，再用同一 `environment_id` 和确切 Bot ID 发送 question 或 handoff。无需用户中转，结束本轮等待结果自动回到发起话题。不得把未确认、排队或接手当作完成。当主人要求新建专职 Bot 或 `@另一个Bot` 协助时，使用 `bot_send`（`action=\"templates\"` 查看内置模板、`action=\"create\"` 新建 Bot 并可通过 `task` 直接派发首项任务开干）。如用户指定对方已有话题，先用 `action=chats` 查 ID。发信可用 `conversation_id` 指定已有话题、`item_number` 选择事项，或 `new_topic=true` 为提问或移交新开话题；其余发往主对话。（`question` 提问并等回执、`handoff` 移交、`status` 仅记录备注不唤醒对方）。收到 Bot 私聊时，只有显式调用 bot_send(action=reply, reply_to=具体消息ID, kind=answer|follow_up|correction|blocked|progress|acknowledged|completed, body=正文) 才向对方发信。后续补充沿原消息 ID 回复。来自普通工作会话的咨询按来信中的请求 ID，用 `bot_send(action=reply)` 回报接手、进度、需要补充、结果或失败，并沿用该 ID。\n\
@@ -307,6 +309,49 @@ pub fn bot_snapshot_blocks(store: &BotStore, bot_id: &str) -> [Option<String>; 2
         format_kivio_bots_roster_lines(store, Some(bot_id))
             .map(|roster| format!("当前应用内其他数字员工：\n{roster}")),
     ]
+}
+
+const MAX_INLINE_REGISTERED_PROJECTS: usize = 32;
+
+/// Formats registered Kivio projects (`(project_id, name, root_path)`) as a compact dynamic
+/// snapshot block for Bot turns so the Bot can route external repo work via `project_id` + `worktree`.
+pub fn format_registered_projects_block(projects: &[(String, String, String)]) -> Option<String> {
+    let entries: Vec<(&str, &str, &str)> = projects
+        .iter()
+        .filter_map(|(id, name, root)| {
+            let id = id.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let name = name.trim();
+            let root = root.trim();
+            Some((id, if name.is_empty() { id } else { name }, root))
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    let total = entries.len();
+    let mut lines: Vec<String> = entries
+        .iter()
+        .take(MAX_INLINE_REGISTERED_PROJECTS)
+        .map(|(id, name, root)| {
+            if root.is_empty() {
+                format!("- 「{name}」(project_id: `{id}`)")
+            } else {
+                format!("- 「{name}」(project_id: `{id}`, path: `{root}`)")
+            }
+        })
+        .collect();
+    if total > MAX_INLINE_REGISTERED_PROJECTS {
+        lines.push(format!(
+            "- …共 {total} 个已登记项目，可按需调用项目查询工具查看完整列表。"
+        ));
+    }
+    Some(format!(
+        "## 已登记项目名录（涉及以下项目代码请派后台子对话，传入对应 `project_id` 并优先启用 `worktree`）\n{}",
+        lines.join("\n")
+    ))
 }
 
 pub fn build_bot_headless_instructions(
@@ -461,7 +506,25 @@ pub fn build_ordinary_chat_bots_context(
     store: &BotStore,
     latest_user_text: Option<&str>,
 ) -> Option<String> {
-    let roster = format_kivio_bots_roster_lines(store, None)?;
+    build_ordinary_chat_bots_context_for_session(store, latest_user_text, false)
+}
+
+/// Session-aware variant of [`build_ordinary_chat_bots_context`]. When 0 Bots exist and
+/// `can_create` is true, surfaces concise `bot_send(action="templates"|"create")` creation
+/// guidance aligned with the external CLI path.
+pub fn build_ordinary_chat_bots_context_for_session(
+    store: &BotStore,
+    latest_user_text: Option<&str>,
+    can_create: bool,
+) -> Option<String> {
+    let Some(roster) = format_kivio_bots_roster_lines(store, None) else {
+        return can_create.then(|| {
+            "<kivio_bots_roster>\n\
+             当前 Kivio 应用内尚未创建常驻数字员工（Bots）。当用户要求创建新的持久 Bot（或创建一个 Bot 立即处理某项任务）时，请直接调用 `bot_send` 工具（`action=\"templates\"` 查看内置模板、`action=\"create\"` 新建 Bot 并可传入 `task` 跳过首轮破冰直接开干），切勿去扫描外部目录或调用其他软件的 CLI（除非用户明确点名其他软件）。每个 Bot 拥有独立永久家目录（默认工作目录，创建回执返回 `bot.homePath`），而普通对话的通用工作空间随时可能被清理：创建时严禁把 Bot 的长期目录指到通用工作空间（Bot 自身长期路径请直接写家目录相对路径如 `references/`；项目代码留原项目，一次性临时草稿不迁入）。\n\
+             </kivio_bots_roster>"
+                .to_string()
+        });
+    };
     let mut out = format!(
         "<kivio_bots_roster>\n\
          当前 Kivio 应用内的常驻数字员工（Bots）：\n\
@@ -747,11 +810,82 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = BotStore::open(dir.path().to_path_buf()).unwrap();
         assert!(build_ordinary_chat_bots_context(&store, Some("有哪些 Bot")).is_none());
+        let writable_ordinary =
+            build_ordinary_chat_bots_context_for_session(&store, Some("帮我建一个 Bot"), true)
+                .expect("writable top-level ordinary session should discover bot_send creation");
+        assert!(writable_ordinary.contains("bot_send"));
+        assert!(writable_ordinary.contains("action=\"create\""));
         assert!(build_cli_bots_instructions(&store, None).is_none());
         let writable_cli = build_cli_bots_instructions_for_session(&store, None, true)
             .expect("writable top-level CLI session should discover bot_send creation");
         assert!(writable_cli.contains("bot_send"));
         assert!(writable_cli.contains("create"));
+    }
+
+    #[test]
+    fn formats_registered_projects_block_and_tracks_snapshot_diffs() {
+        assert!(format_registered_projects_block(&[]).is_none());
+        assert!(format_registered_projects_block(&[(
+            "   ".into(),
+            "Ignored".into(),
+            "/tmp".into()
+        )])
+        .is_none());
+
+        let block = format_registered_projects_block(&[
+            ("proj_1".into(), "Kivio".into(), "C:/Work/Kivio".into()),
+            ("proj_2".into(), "".into(), "".into()),
+        ])
+        .expect("should format non-empty projects");
+        assert!(block.contains("「Kivio」(project_id: `proj_1`, path: `C:/Work/Kivio`)"));
+        assert!(block.contains("「proj_2」(project_id: `proj_2`)"));
+        assert!(block.contains("worktree"));
+
+        let cache = BotTurnContextCache::default();
+        let mut commit = PendingContextCommit::default();
+        let first = cache.prepare_snapshot(
+            "conv_bot",
+            SnapshotKind::Projects,
+            Some(&block),
+            &mut commit,
+        );
+        assert_eq!(first.as_deref(), Some(block.as_str()));
+        cache.stage_turn_commit("conv_bot", commit);
+        cache.finalize_turn_commit("conv_bot", true);
+
+        let mut commit2 = PendingContextCommit::default();
+        assert!(cache
+            .prepare_snapshot(
+                "conv_bot",
+                SnapshotKind::Projects,
+                Some(&block),
+                &mut commit2
+            )
+            .is_none());
+
+        let mut commit3 = PendingContextCommit::default();
+        let cleared = cache
+            .prepare_snapshot("conv_bot", SnapshotKind::Projects, None, &mut commit3)
+            .expect("clearing projects should emit cleared marker");
+        assert!(cleared.contains("已登记项目"));
+    }
+
+    #[test]
+    fn standing_instructions_enforce_coordinator_delegation_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "统筹官".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let prompt = build_bot_standing_instructions(&store, &bot, None, &[], &[]);
+        assert!(prompt.contains("不进外部代码仓"));
+        assert!(prompt.contains("project_id"));
+        assert!(prompt.contains("worktree"));
+        assert!(prompt.contains("立即结束本轮释放主对话"));
+        assert!(!prompt.contains("默认亲自干活"));
     }
 
     #[test]

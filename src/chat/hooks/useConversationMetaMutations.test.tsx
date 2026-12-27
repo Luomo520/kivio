@@ -6,6 +6,9 @@ import { persistLastChatModelToSettings, saveLastThinkingLevel, saveLastWebSearc
 import { saveLastModel } from '../../data/chatModelPreference'
 import { saveLastAgentRuntime } from '../lastAgentRuntime'
 import type { AgentRuntimeConfig, Conversation } from '../types'
+import { api } from '../../api/tauri'
+import { setBotsSnapshotLocal } from '../bots/botsStore'
+import type { BotSummary } from '../../api/botContracts'
 import { useConversationMetaMutations } from './useConversationMetaMutations'
 
 vi.mock('../api', () => ({
@@ -188,6 +191,85 @@ describe('useConversationMetaMutations: runtime', () => {
     draft.setAgentRuntime.mockClear()
     await act(async () => { await result.current.persistApprovedExternalSandbox('other', EXTERNAL, 'workspace') })
     expect(draft.setAgentRuntime).not.toHaveBeenCalled()
+  })
+
+  it('syncs Bot Home Chat runtime and thinking level via saveBotRuntime and reports failures with notifyError', async () => {
+    const botHomeConv = conversation({
+      id: 'conv_bot_home',
+      bot_id: 'bot_sync',
+      provider_id: 'openai',
+      model: 'gpt-5',
+      agent_runtime: EXTERNAL,
+      thinking_level: 'high',
+    } as Partial<Conversation>)
+    const sampleBot: BotSummary = {
+      id: 'bot_sync',
+      slug: 'sync',
+      name: '同步助理',
+      avatar: { kind: 'mascot', id: 'seahorse' },
+      color: '#1d6bf0',
+      homeConversationId: 'conv_bot_home',
+      runtime: {
+        followDefault: false,
+        agentRuntime: BUILTIN,
+        providerId: 'openai',
+        model: 'gpt-4.1',
+        connectionId: 'key-a',
+        thinkingLevel: 'medium',
+      },
+      inheritGlobalL1: true,
+      knowledgeBaseIds: [],
+      paused: false,
+      firstRun: false,
+      tidyUp: { enabled: true, every: 'night', consecutiveFailures: 0 },
+      itemsStaleDays: 5,
+      itemsSeenEventId: 0,
+      sortOrder: 0,
+      createdAt: 1,
+      updatedAt: 1,
+      homePath: '/tmp/bots/sync',
+      needsYouCount: 0,
+      workingCount: 0,
+      waitingCount: 0,
+      unseenItemActivity: false,
+    }
+    setBotsSnapshotLocal({ bots: [sampleBot] })
+    const botsUpdateSpy = vi.spyOn(api, 'botsUpdate').mockRejectedValueOnce(new Error('bot sync rejected'))
+    mockSetRuntime.mockResolvedValueOnce(botHomeConv)
+
+    const { result } = setup(botHomeConv, BUILTIN)
+    await act(async () => { await result.current.changeRuntime(EXTERNAL) })
+
+    expect(botsUpdateSpy).toHaveBeenCalledWith('bot_sync', {
+      runtime: expect.objectContaining({
+        followDefault: false,
+        agentRuntime: EXTERNAL,
+      }),
+    })
+    expect(getNotices()).toContainEqual(expect.objectContaining({ tone: 'error', message: 'bot sync rejected' }))
+
+    for (const notice of getNotices()) dismissNotice(notice.id)
+    // 同名模型只换 Key 时，后续思考档位更新也要沿用已保存的新来源。
+    const selected = { ...sampleBot.runtime, connectionId: 'key-b' }
+    botsUpdateSpy.mockResolvedValueOnce({ ...sampleBot, runtime: selected })
+    mockUpdate.mockResolvedValueOnce({
+      ...botHomeConv, agent_runtime: BUILTIN, model: 'gpt-4.1', connection_id: 'key-b', thinking_level: 'medium',
+    })
+    await act(async () => { await result.current.changeModel('openai', 'gpt-4.1', 'key-b') })
+    expect(botsUpdateSpy).toHaveBeenLastCalledWith('bot_sync', { runtime: selected })
+
+    botsUpdateSpy.mockRejectedValueOnce(new Error('thinking sync rejected'))
+    mockUpdate.mockResolvedValueOnce(botHomeConv)
+
+    await act(async () => { await result.current.changeThinkingLevel('low') })
+    expect(botsUpdateSpy).toHaveBeenLastCalledWith('bot_sync', {
+      runtime: expect.objectContaining({
+        connectionId: 'key-b',
+        thinkingLevel: 'low',
+      }),
+    })
+    expect(getNotices()).toContainEqual(expect.objectContaining({ tone: 'error', message: 'thinking sync rejected' }))
+    botsUpdateSpy.mockRestore()
   })
 })
 

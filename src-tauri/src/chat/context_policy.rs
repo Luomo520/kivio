@@ -827,6 +827,38 @@ pub(crate) async fn summarize_runtime_history(
     cancel: Option<crate::chat::agent::session::PolicyFuture<'_, ()>>,
     progress: Option<&dyn PolicyProgress>,
 ) -> kivio_agent_sdk::context::SummaryResult {
+    summarize_runtime_history_with_instructions(
+        state,
+        provider,
+        model,
+        messages,
+        automatic,
+        history_budget,
+        max_output,
+        conversation_id,
+        message_id,
+        None,
+        cancel,
+        progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn summarize_runtime_history_with_instructions(
+    state: &AppState,
+    provider: &crate::settings::ModelProvider,
+    model: &str,
+    messages: &[RuntimeMessage],
+    automatic: bool,
+    history_budget: Option<kivio_agent_sdk::context::HistoryBudget<'_>>,
+    max_output: u32,
+    conversation_id: &str,
+    message_id: &str,
+    custom_instructions: Option<&str>,
+    cancel: Option<crate::chat::agent::session::PolicyFuture<'_, ()>>,
+    progress: Option<&dyn PolicyProgress>,
+) -> kivio_agent_sdk::context::SummaryResult {
     // Allow one transient reconnect per batch when retries are enabled. The
     // summary planner alone handles overflow by changing the batch, never HTTP.
     let attempts = crate::api::effective_retry_attempts(&state.settings_read()).min(2);
@@ -847,6 +879,10 @@ pub(crate) async fn summarize_runtime_history(
     options.options.thinking_enabled = thinking_enabled;
     options.options.thinking_level = thinking_level;
     options.automatic = automatic;
+    options.custom_instructions = custom_instructions
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     options.capabilities = Some(crate::chat::model::ModelCapabilities {
         reasoning: reasoning_supported,
         vision: crate::chat::model_metadata::model_supports_vision(Some(provider), model),

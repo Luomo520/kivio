@@ -151,6 +151,7 @@ pub fn save_item(
                 args.close_note
                     .or(existing.close_note)
                     .map(|s| truncate_str(s.trim(), 1_000))
+                    .filter(|s| !s.is_empty())
             } else {
                 None
             };
@@ -267,7 +268,8 @@ pub fn save_item(
             let close_note = args
                 .close_note
                 .as_deref()
-                .map(|s| truncate_str(s.trim(), 1_000));
+                .map(|s| truncate_str(s.trim(), 1_000))
+                .filter(|s| !s.is_empty());
             let closed_at = (!status.is_open()).then_some(now);
             let conv_id = args
                 .conversation_id
@@ -564,48 +566,74 @@ pub fn set_link(
     })
 }
 
-/// Drains all `mail_state = 'owed'` item action groups into `OrchestrationQueue` reliably.
-/// Safe to call concurrently and on startup recovery.
+/// Transitions any `waiting` item linked to `automation_id` back to `working` and records
+/// `wait_ended` (`mail_state = 'owed'`) in a single atomic SQLite transaction.
+/// Settles on both success and terminal failure/cancellation so items never hang forever in `waiting`.
 pub fn settle_waiting_automation_items(
     store: &BotStore,
     automation_id: &str,
     automation_name: &str,
     status: &str,
 ) -> bool {
-    if status != "success" {
+    let normalized = status.trim().to_ascii_lowercase();
+    if matches!(normalized.as_str(), "" | "running" | "queued" | "pending") {
         return false;
     }
     let now = now_secs();
-    let summary = format!("关联自动化工作流「{automation_name}」已完成本次运行。");
-    let mut need_drain = false;
-    let _ = store.with_conn(|conn| {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT i.uid
-                 FROM bot_item_links l
-                 JOIN bot_items i ON i.uid = l.item_uid
-                 WHERE l.kind = 'automation' AND l.ref = ?1 AND i.status = 'waiting'",
-            )
-            .map_err(|e| format!("query waiting items for automation: {e}"))?;
-        let uids: Vec<String> = stmt
-            .query_map(params![automation_id], |r| r.get(0))
-            .map_err(|e| format!("map waiting automation items: {e}"))?
-            .filter_map(Result::ok)
-            .collect();
+    let summary = match normalized.as_str() {
+        "success" | "succeeded" | "completed" => {
+            format!("关联自动化工作流「{automation_name}」已完成本次运行。")
+        }
+        "cancelled" | "canceled" => format!(
+            "关联自动化工作流「{automation_name}」已取消，请核实是否需要重新运行或更新事项状态。"
+        ),
+        _ => format!(
+            "关联自动化工作流「{automation_name}」执行失败（状态：{status}），请排查失败原因并处理异常。"
+        ),
+    };
+    match store.with_conn(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin settle_waiting_automation_items tx: {e}"))?;
+        let uids: Vec<String> = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT i.uid
+                     FROM bot_item_links l
+                     JOIN bot_items i ON i.uid = l.item_uid
+                     WHERE l.kind = 'automation' AND l.ref = ?1 AND i.status = 'waiting'",
+                )
+                .map_err(|e| format!("query waiting items for automation: {e}"))?;
+            let rows = stmt
+                .query_map(params![automation_id], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("map waiting automation items: {e}"))?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected
+                    .push(row.map_err(|e| format!("decode waiting automation item uid: {e}"))?);
+            }
+            collected
+        };
 
+        let mut need_drain = false;
         for uid in uids {
             need_drain = true;
             let ev_id = insert_item_event(
-                conn,
+                &tx,
                 &uid,
                 None,
                 "wait_ended",
-                &json!({ "kind": "automation", "id": automation_id, "name": automation_name }),
-                &json!({ "summary": summary }),
+                &json!({
+                    "kind": "automation",
+                    "id": automation_id,
+                    "name": automation_name,
+                    "status": normalized,
+                }),
+                &json!({ "summary": summary, "status": normalized }),
                 "owed",
                 now,
             )?;
-            let _ = conn.execute(
+            tx.execute(
                 "UPDATE bot_items SET
                     status = 'working',
                     wait_summary = NULL,
@@ -615,15 +643,261 @@ pub fn settle_waiting_automation_items(
                     updated_at = ?2
                  WHERE uid = ?3",
                 params![ev_id, now, uid],
-            );
+            )
+            .map_err(|e| format!("update waiting automation item {uid}: {e}"))?;
         }
-        Ok(())
-    });
-    need_drain
+        tx.commit()
+            .map_err(|e| format!("commit settle_waiting_automation_items: {e}"))?;
+        Ok(need_drain)
+    }) {
+        Ok(need_drain) => need_drain,
+        Err(err) => {
+            eprintln!("[bots] settle_waiting_automation_items failed for {automation_id}: {err}");
+            false
+        }
+    }
 }
 
-/// Called by `automation` when a canvas automation run finishes successfully.
-/// Transitions any `waiting` item linked to `automation_id` back to `working` and records `wait_ended`.
+/// Atomically transitions any `waiting` item linked to `task_id` back to `working` and records
+/// `wait_ended`. Returns `(settled_any, need_drain)`.
+pub fn settle_waiting_schedule_items(
+    store: &BotStore,
+    task_id: &str,
+    task_name: &str,
+    run_status: &str,
+    run_succeeded: bool,
+    run_conversation_id: Option<&str>,
+    summary: &str,
+) -> Result<(bool, bool), String> {
+    let now = now_secs();
+    store.with_conn(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin settle_waiting_schedule_items tx: {e}"))?;
+        let targets: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT i.uid, i.conversation_id
+                     FROM bot_item_links l
+                     JOIN bot_items i ON i.uid = l.item_uid
+                     WHERE l.kind = 'schedule' AND l.ref = ?1 AND i.status = 'waiting'",
+                )
+                .map_err(|e| format!("query waiting items for schedule: {e}"))?;
+            let rows = stmt
+                .query_map(params![task_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| format!("map waiting schedule items: {e}"))?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row.map_err(|e| format!("decode waiting schedule item: {e}"))?);
+            }
+            collected
+        };
+
+        let mut settled_any = false;
+        let mut need_drain = false;
+        for (uid, item_conv_id) in targets {
+            settled_any = true;
+            // If the scheduled task succeeded in the exact same conversation, don't send a redundant
+            // second wake message; on failures, interruptions, expirations, or cross-conversation
+            // triggers, mark `owed` so the Bot wakes up and handles the result/error.
+            let same_conv_already_ran =
+                run_succeeded && run_conversation_id == Some(item_conv_id.as_str());
+            let mail_state = if same_conv_already_ran {
+                "none"
+            } else {
+                need_drain = true;
+                "owed"
+            };
+            let ev_id = insert_item_event(
+                &tx,
+                &uid,
+                None,
+                "wait_ended",
+                &json!({
+                    "kind": "schedule",
+                    "id": task_id,
+                    "name": task_name,
+                    "status": run_status,
+                }),
+                &json!({ "summary": summary, "status": run_status }),
+                mail_state,
+                now,
+            )?;
+            tx.execute(
+                "UPDATE bot_items SET
+                    status = 'working',
+                    wait_summary = NULL,
+                    version = version + 1,
+                    last_event_id = ?1,
+                    last_activity_at = ?2,
+                    updated_at = ?2
+                 WHERE uid = ?3",
+                params![ev_id, now, uid],
+            )
+            .map_err(|e| format!("update waiting schedule item {uid}: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit settle_waiting_schedule_items: {e}"))?;
+        Ok((settled_any, need_drain))
+    })
+}
+
+/// Atomically transitions any `waiting` item linked to a delegated task/thread back to `working`,
+/// records a `wait_ended` event with `mail_state = 'owed'`, and returns whether any item was woken.
+/// Settles on both success and failure/cancellation/interruption.
+pub fn settle_waiting_delegation_items(
+    store: &BotStore,
+    delegation_ref: &str,
+    status: &str,
+    summary: Option<&str>,
+) -> Result<bool, String> {
+    settle_waiting_delegation_items_for_refs(store, &[delegation_ref], status, summary)
+}
+
+pub fn settle_waiting_delegation_items_for_refs(
+    store: &BotStore,
+    refs: &[&str],
+    status: &str,
+    summary: Option<&str>,
+) -> Result<bool, String> {
+    let normalized = status.trim().to_ascii_lowercase();
+    if matches!(normalized.as_str(), "" | "running" | "queued" | "pending") {
+        return Ok(false);
+    }
+    let clean_refs: Vec<&str> = refs
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(&primary_ref) = clean_refs.first() else {
+        return Ok(false);
+    };
+
+    let detail = summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" 摘要：{}", truncate_str(s, 300)))
+        .unwrap_or_default();
+    let wait_msg = match normalized.as_str() {
+        "completed" | "succeeded" | "success" => {
+            format!("关联委派任务（{primary_ref}）已完成。{detail}")
+        }
+        "cancelled" | "canceled" => format!(
+            "关联委派任务（{primary_ref}）已取消。{detail} 请核实现状并决定是否重新委派或更新事项状态。"
+        ),
+        "interrupted" => format!(
+            "关联委派任务（{primary_ref}）执行被中断。{detail} 请核实现状并决定是否继续推进。"
+        ),
+        _ => format!(
+            "关联委派任务（{primary_ref}）执行失败（状态：{status}）。{detail} 请检查子任务异常并处理。"
+        ),
+    };
+
+    let now = now_secs();
+    store.with_conn(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin settle_waiting_delegation_items tx: {e}"))?;
+        let mut uids = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT i.uid
+                     FROM bot_item_links l
+                     JOIN bot_items i ON i.uid = l.item_uid
+                     WHERE l.kind = 'delegation' AND l.ref = ?1 AND i.status = 'waiting'",
+                )
+                .map_err(|e| format!("query waiting items for delegation: {e}"))?;
+            for target_ref in &clean_refs {
+                let rows = stmt
+                    .query_map(params![target_ref], |r| r.get::<_, String>(0))
+                    .map_err(|e| format!("map waiting delegation items: {e}"))?;
+                for row in rows {
+                    let uid =
+                        row.map_err(|e| format!("decode waiting delegation item uid: {e}"))?;
+                    if !uids.contains(&uid) {
+                        uids.push(uid);
+                    }
+                }
+            }
+        }
+
+        let mut need_drain = false;
+        for uid in uids {
+            need_drain = true;
+            let ev_id = insert_item_event(
+                &tx,
+                &uid,
+                None,
+                "wait_ended",
+                &json!({
+                    "kind": "delegation",
+                    "ref": primary_ref,
+                    "status": normalized,
+                }),
+                &json!({
+                    "summary": wait_msg,
+                    "status": normalized,
+                    "delegationRef": primary_ref,
+                }),
+                "owed",
+                now,
+            )?;
+            tx.execute(
+                "UPDATE bot_items SET
+                    status = 'working',
+                    wait_summary = NULL,
+                    version = version + 1,
+                    last_event_id = ?1,
+                    last_activity_at = ?2,
+                    updated_at = ?2
+                 WHERE uid = ?3",
+                params![ev_id, now, uid],
+            )
+            .map_err(|e| format!("update waiting delegation item {uid}: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit settle_waiting_delegation_items: {e}"))?;
+        Ok(need_drain)
+    })
+}
+
+/// Atomically rebinds open Bot items (`planned`, `working`, `waiting`, `needs_you`) belonging
+/// to `bot_id` from `from_conversation_id` to `to_conversation_id` (e.g. during Home Chat
+/// rotation) while preserving closed historical items and original `last_activity_at` timestamps.
+pub fn rebind_open_items_conversation(
+    store: &BotStore,
+    bot_id: &str,
+    from_conversation_id: &str,
+    to_conversation_id: &str,
+) -> Result<usize, String> {
+    let from_id = from_conversation_id.trim();
+    let to_id = to_conversation_id.trim();
+    if from_id.is_empty() || to_id.is_empty() || from_id == to_id {
+        return Ok(0);
+    }
+    store.with_conn(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin rebind_open_items_conversation tx: {e}"))?;
+        let changed = tx
+            .execute(
+                "UPDATE bot_items
+                 SET conversation_id = ?1
+                 WHERE owner_bot_id = ?2
+                   AND conversation_id = ?3
+                   AND status NOT IN ('done', 'canceled')",
+                params![to_id, bot_id, from_id],
+            )
+            .map_err(|e| format!("rebind open bot items conversation: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit rebind_open_items_conversation: {e}"))?;
+        Ok(changed)
+    })
+}
+
 /// Builds the bounded `<= 12 lines / 1500 bytes` Live Work digest for a Bot + identifies any
 /// idle `working` items belonging to `conversation_id` that have no active background work.
 pub fn build_live_work_digest_from(
@@ -633,12 +907,35 @@ pub fn build_live_work_digest_from(
     has_live_subagents: bool,
     is_link_active: impl Fn(&BotItemLink) -> bool,
 ) -> (String, Vec<(i64, i64)>) {
+    build_live_work_digest_at(
+        store,
+        bot_id,
+        conversation_id,
+        has_live_subagents,
+        now_secs(),
+        is_link_active,
+    )
+}
+
+pub fn build_live_work_digest_at(
+    store: &BotStore,
+    bot_id: &str,
+    conversation_id: &str,
+    has_live_subagents: bool,
+    now: i64,
+    is_link_active: impl Fn(&BotItemLink) -> bool,
+) -> (String, Vec<(i64, i64)>) {
     let Ok(mut open_items) = list_items(store, bot_id, false) else {
         return (String::new(), Vec::new());
     };
     if open_items.is_empty() {
         return (String::new(), Vec::new());
     }
+    let stale_days = store
+        .get_bot(bot_id)
+        .map(|bot| bot.items_stale_days)
+        .unwrap_or(0);
+    let stale_threshold_secs = i64::from(stale_days) * 86_400;
 
     let status_rank = |s: BotItemStatus| match s {
         BotItemStatus::NeedsYou => 0,
@@ -669,7 +966,7 @@ pub fn build_live_work_digest_from(
     let mut used_bytes = lines[0].len();
 
     for (idx, item) in open_items.iter().take(MAX_LIVE_WORK_ITEMS).enumerate() {
-        let extra = match item.status {
+        let mut extra = match item.status {
             BotItemStatus::NeedsYou => " · 等待主人拍板".to_string(),
             BotItemStatus::Waiting => item
                 .wait_summary
@@ -678,6 +975,14 @@ pub fn build_live_work_digest_from(
                 .unwrap_or_default(),
             _ => String::new(),
         };
+        if stale_days > 0 {
+            let last_ts = item.last_activity_at.max(item.updated_at);
+            let idle_secs = now.saturating_sub(last_ts);
+            if idle_secs >= stale_threshold_secs {
+                let idle_days = (idle_secs / 86_400).max(i64::from(stale_days));
+                extra.push_str(&format!(" · 超期{idle_days}天未更新，请回查"));
+            }
+        }
         let line = format!(
             "- #{} [{}] {}{}",
             item.number,
@@ -1234,17 +1539,17 @@ mod tests {
         let (bot, _) = store
             .create_bot(crate::bots::types::BotCreateInput {
                 name: "值班管家".into(),
-                template_id: Some("morning-brief".into()),
+                template_id: Some("competitor-watch".into()),
                 ..Default::default()
             })
             .unwrap();
 
         // Template skills must be indexed in AGENTS.md and surfaced to External CLI instructions
         let agents_md = fs::read_to_string(store.bot_home_dir(&bot).join("AGENTS.md")).unwrap();
-        assert!(agents_md.contains("skills/brief-dashboard/SKILL.md"));
+        assert!(agents_md.contains("skills/competitor-diff-radar/SKILL.md"));
         let cli_hint =
             crate::bots::runtime::build_cli_bots_instructions(&store, Some(&bot.id)).unwrap();
-        assert!(cli_hint.contains("brief-dashboard"));
+        assert!(cli_hint.contains("competitor-diff-radar"));
         assert!(cli_hint.contains("automation"));
 
         // Create a waiting item linked to an automation
@@ -1275,17 +1580,48 @@ mod tests {
         assert_eq!(linked.links.len(), 1);
         assert_eq!(linked.links[0].kind, BotItemLinkKind::Automation);
 
-        // Failed automation run must NOT wake the waiting item
+        // Non-terminal automation status must NOT wake the waiting item
         assert!(!settle_waiting_automation_items(
+            &store,
+            "auto_fetch_1",
+            "早间抓取流",
+            "running"
+        ));
+        let still_waiting = get_item_detail(&store, &bot.id, item.number).unwrap();
+        assert_eq!(still_waiting.item.status, BotItemStatus::Waiting);
+
+        // Failed automation run MUST wake the waiting item so it never hangs forever
+        assert!(settle_waiting_automation_items(
             &store,
             "auto_fetch_1",
             "早间抓取流",
             "error"
         ));
-        let still_waiting = get_item_detail(&store, &bot.id, item.number).unwrap();
-        assert_eq!(still_waiting.item.status, BotItemStatus::Waiting);
+        let woke_on_error = get_item_detail(&store, &bot.id, item.number).unwrap();
+        assert_eq!(woke_on_error.item.status, BotItemStatus::Working);
+        assert!(woke_on_error.item.wait_summary.is_none());
+        assert_eq!(woke_on_error.events[0].kind, "wait_ended");
+        assert!(woke_on_error.events[0].data["summary"]
+            .as_str()
+            .unwrap()
+            .contains("执行失败"));
 
-        // Successful automation run wakes the item to `working` and queues `owed` mail
+        // Re-enter waiting and confirm successful automation run also wakes the item
+        save_item(
+            &store,
+            &bot.id,
+            "conv_home",
+            SaveBotItemArgs {
+                number: Some(item.number),
+                status: Some(BotItemStatus::Waiting),
+                wait_summary: Some("等待重试完成".into()),
+                expected_version: Some(woke_on_error.item.version),
+                actor: json!({ "kind": "bot", "id": bot.id }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
         assert!(settle_waiting_automation_items(
             &store,
             "auto_fetch_1",
@@ -1307,6 +1643,343 @@ mod tests {
                 .map_err(|e| e.to_string())
             })
             .unwrap();
-        assert_eq!(owed_count, 1);
+        assert_eq!(owed_count, 2);
+    }
+
+    #[test]
+    fn delegation_and_schedule_settlement_wake_on_both_success_and_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "闭环员工".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let del_item = save_item(
+            &store,
+            &bot.id,
+            "conv_home",
+            SaveBotItemArgs {
+                title: Some("排查登录 Bug".into()),
+                status: Some(BotItemStatus::Waiting),
+                wait_summary: Some("等待子任务返回".into()),
+                actor: json!({ "kind": "bot", "id": bot.id }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        set_link(
+            &store,
+            &bot.id,
+            del_item.number,
+            BotItemLinkKind::Delegation,
+            "task_bug_1",
+            Some("Bug 排查子任务"),
+            false,
+            &json!({ "kind": "bot", "id": bot.id }),
+        )
+        .unwrap();
+
+        // Non-terminal delegation status does not wake
+        assert!(!settle_waiting_delegation_items(&store, "task_bug_1", "running", None).unwrap());
+
+        // Failed delegation wakes the waiting item with failure summary
+        assert!(settle_waiting_delegation_items(
+            &store,
+            "task_bug_1",
+            "failed",
+            Some("cargo test failed in auth.rs")
+        )
+        .unwrap());
+        let after_fail = get_item_detail(&store, &bot.id, del_item.number).unwrap();
+        assert_eq!(after_fail.item.status, BotItemStatus::Working);
+        assert_eq!(after_fail.events[0].kind, "wait_ended");
+        let fail_summary = after_fail.events[0].data["summary"].as_str().unwrap();
+        assert!(fail_summary.contains("执行失败"));
+        assert!(fail_summary.contains("cargo test failed in auth.rs"));
+
+        // Re-park waiting and test cancelled wake via alternate thread ref
+        save_item(
+            &store,
+            &bot.id,
+            "conv_home",
+            SaveBotItemArgs {
+                number: Some(del_item.number),
+                status: Some(BotItemStatus::Waiting),
+                wait_summary: Some("等待重跑".into()),
+                expected_version: Some(after_fail.item.version),
+                actor: json!({ "kind": "bot", "id": bot.id }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(settle_waiting_delegation_items_for_refs(
+            &store,
+            &["conv_child_99", "task_bug_1"],
+            "cancelled",
+            Some("用户手动取消")
+        )
+        .unwrap());
+        let after_cancel = get_item_detail(&store, &bot.id, del_item.number).unwrap();
+        assert_eq!(after_cancel.item.status, BotItemStatus::Working);
+        assert!(after_cancel.events[0].data["summary"]
+            .as_str()
+            .unwrap()
+            .contains("已取消"));
+
+        // Schedule failure settles waiting item and requests mail drain even on same conversation
+        let sched_item = save_item(
+            &store,
+            &bot.id,
+            "conv_home",
+            SaveBotItemArgs {
+                title: Some("等待定时构建检查".into()),
+                status: Some(BotItemStatus::Waiting),
+                wait_summary: Some("等待定时任务触发".into()),
+                actor: json!({ "kind": "bot", "id": bot.id }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        set_link(
+            &store,
+            &bot.id,
+            sched_item.number,
+            BotItemLinkKind::Schedule,
+            "sched_1",
+            Some("构建巡检"),
+            false,
+            &json!({ "kind": "bot", "id": bot.id }),
+        )
+        .unwrap();
+
+        let (settled, need_drain) = settle_waiting_schedule_items(
+            &store,
+            "sched_1",
+            "构建巡检",
+            "failed",
+            false,
+            Some("conv_home"),
+            "关联定时任务「构建巡检」执行失败（网络超时），请核查错误并决定下一步处理。",
+        )
+        .unwrap();
+        assert!(settled);
+        assert!(need_drain);
+        let sched_after = get_item_detail(&store, &bot.id, sched_item.number).unwrap();
+        assert_eq!(sched_after.item.status, BotItemStatus::Working);
+        assert!(sched_after.events[0].data["summary"]
+            .as_str()
+            .unwrap()
+            .contains("执行失败"));
+    }
+
+    #[test]
+    fn live_work_digest_marks_stale_open_items_and_respects_zero_disable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "超期回查员".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let item = save_item(
+            &store,
+            &bot.id,
+            "conv_home",
+            SaveBotItemArgs {
+                title: Some("跟进客户合同回签".into()),
+                status: Some(BotItemStatus::Waiting),
+                wait_summary: Some("等待法务反馈".into()),
+                actor: json!({ "kind": "bot", "id": bot.id }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Default items_stale_days is 5: 4 days later -> still fresh, no stale warning
+        let (fresh_digest, _) = build_live_work_digest_at(
+            &store,
+            &bot.id,
+            "conv_home",
+            false,
+            item.last_activity_at + 4 * 86_400,
+            |_| false,
+        );
+        assert!(fresh_digest.contains("跟进客户合同回签"));
+        assert!(!fresh_digest.contains("超期"));
+
+        // 6 days later -> stale warning appears
+        let (stale_digest, _) = build_live_work_digest_at(
+            &store,
+            &bot.id,
+            "conv_home",
+            false,
+            item.last_activity_at + 6 * 86_400,
+            |_| false,
+        );
+        assert!(stale_digest.contains("超期6天未更新，请回查"));
+
+        // Setting items_stale_days = 0 disables stale reminders
+        store
+            .update_bot(
+                &bot.id,
+                crate::bots::types::BotUpdateInput {
+                    items_stale_days: Some(0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (disabled_digest, _) = build_live_work_digest_at(
+            &store,
+            &bot.id,
+            "conv_home",
+            false,
+            item.last_activity_at + 10 * 86_400,
+            |_| false,
+        );
+        assert!(!disabled_digest.contains("超期"));
+    }
+
+    #[test]
+    fn rebind_open_items_conversation_migrates_only_open_home_items_and_prevents_duplicate_schedule_wake(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "事项迁移员".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let waiting_home = save_item(
+            &store,
+            &bot.id,
+            "conv_home_old",
+            SaveBotItemArgs {
+                title: Some("等待定时巡检".into()),
+                status: Some(BotItemStatus::Waiting),
+                wait_summary: Some("等待早报定时任务".into()),
+                actor: json!({ "kind": "bot", "id": bot.id }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        set_link(
+            &store,
+            &bot.id,
+            waiting_home.number,
+            BotItemLinkKind::Schedule,
+            "sched_home_1",
+            Some("早报"),
+            false,
+            &json!({ "kind": "bot", "id": bot.id }),
+        )
+        .unwrap();
+
+        let working_home = save_item(
+            &store,
+            &bot.id,
+            "conv_home_old",
+            SaveBotItemArgs {
+                title: Some("持续跟进交付".into()),
+                status: Some(BotItemStatus::Working),
+                actor: json!({ "kind": "bot", "id": bot.id }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let closed_home = save_item(
+            &store,
+            &bot.id,
+            "conv_home_old",
+            SaveBotItemArgs {
+                title: Some("已结项旧任务".into()),
+                status: Some(BotItemStatus::Done),
+                close_note: Some("已完成".into()),
+                actor: json!({ "kind": "bot", "id": bot.id }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let topic_item = save_item(
+            &store,
+            &bot.id,
+            "conv_topic_1",
+            SaveBotItemArgs {
+                title: Some("子话题事项".into()),
+                status: Some(BotItemStatus::Working),
+                actor: json!({ "kind": "bot", "id": bot.id }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let moved =
+            rebind_open_items_conversation(&store, &bot.id, "conv_home_old", "conv_home_new")
+                .unwrap();
+        assert_eq!(moved, 2);
+
+        let waiting_after = get_item_detail(&store, &bot.id, waiting_home.number)
+            .unwrap()
+            .item;
+        assert_eq!(waiting_after.conversation_id, "conv_home_new");
+        assert_eq!(
+            waiting_after.last_activity_at,
+            waiting_home.last_activity_at
+        );
+
+        let working_after = get_item_detail(&store, &bot.id, working_home.number)
+            .unwrap()
+            .item;
+        assert_eq!(working_after.conversation_id, "conv_home_new");
+
+        // Closed home item and topic item stay bound to their original conversations
+        assert_eq!(
+            get_item_detail(&store, &bot.id, closed_home.number)
+                .unwrap()
+                .item
+                .conversation_id,
+            "conv_home_old"
+        );
+        assert_eq!(
+            get_item_detail(&store, &bot.id, topic_item.number)
+                .unwrap()
+                .item
+                .conversation_id,
+            "conv_topic_1"
+        );
+
+        // Rebound schedule succeeding in conv_home_new sees same_conv_already_ran -> NO duplicate mail drain
+        let (settled, need_drain) = settle_waiting_schedule_items(
+            &store,
+            "sched_home_1",
+            "早报",
+            "succeeded",
+            true,
+            Some("conv_home_new"),
+            "关联定时任务「早报」已完成本次触发。",
+        )
+        .unwrap();
+        assert!(settled);
+        assert!(
+            !need_drain,
+            "rebound open item must match new home conversation and avoid duplicate wake"
+        );
+
+        // Idle working detection works on conv_home_new
+        let (_, idle_working) = build_live_work_digest_at(
+            &store,
+            &bot.id,
+            "conv_home_new",
+            false,
+            working_after.last_activity_at + 10,
+            |_| false,
+        );
+        assert!(idle_working.iter().any(|(n, _)| *n == working_home.number));
     }
 }

@@ -73,7 +73,27 @@ pub(crate) fn cli_runtime_instructions(app: &AppHandle, conversation: &Conversat
     if is_child {
         return "## Kivio delegated task\nCarry out this delegated task directly; do not spawn subagents or call `delegate_task` unless the task explicitly asks. When the prompt specifies a JSON Schema, submit the matching value via `Kivio-server` `tool_call` with `name: \"kivio_submit_output\"` and `arguments: {\"value\": ...}`. You can discover `parent_thread_id` and peer threads via `orchestrator_capabilities` or `kivio_thread_list`, and coordinate via `kivio_thread_read` / `kivio_thread_send` within your permission ceiling when needed. Use `tool_search` when you need other `Kivio-server` tools.".into();
     }
+    if conversation
+        .bot_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        return cli_bot_coordinator_prompt();
+    }
     cli_orchestration_prompt(conversation.agent_runtime.external_agent_id.as_deref())
+}
+
+fn cli_bot_coordinator_prompt() -> String {
+    r#"## Kivio-server Bot Coordinator & Tools
+You are a persistent Kivio Bot coordinator. Keep this conversation fast, clean, and responsive — never block it with long multi-step loops or external repository work.
+- Handle lightweight tasks inline (≤ 2–3 steps, without entering any external project repository): Q&A, clarifying requirements in one sentence, querying mounted knowledge bases (`kivio_knowledge_search`), editing your own home `SOUL.md` / `MEMORY.md` / `skills/`, updating `bot_items`, or rendering simple light-theme cards with `html_render`.
+- Delegate all external project repository work (reading source, bug reproduction, edits, tests) and multi-step deliverables asynchronously via Kivio-server `delegate_task` (`mode: "async"`, passing `project_id` and `workspace_strategy: {"kind": "worktree"}` for external repos). When tracking an item, link the returned task `id` via `bot_items(action="link", link_kind="delegation", ...)`.
+- Dispatch and release immediately: after calling `delegate_task`, reply in ONE short sentence confirming what was dispatched and immediately end your turn so this chat stays free until automatic completion or question wake. Never wait in the foreground, never poll `task_status`, and never `sleep`.
+- Reuse existing child threads on follow-ups: when the user follows up on an item that already has a linked delegated thread, prefer continuing that thread via `kivio_thread_send` with its `thread_id` instead of spawning a duplicate delegation.
+- Call `orchestrator_capabilities` once before your first `delegate_task` (and again only on error or a runtime change). Pass a self-contained `task` free of secrets (each child starts with no parent history). If woken by a child question, inspect and answer via `kivio_pending_request`. Cancel unneeded delegations with `tool_call` -> `task_cancel` (never `kivio_thread_interrupt`).
+- Visuals & preview: render inline charts, tables, or light-theme dashboards with `html_render` (pass a stable `page_id` for recurring pinned dashboards; use `html_preview` only for complex charts/SVGs, at most 1–2 checks).
+- Deferred tools: call `tool_search` for schemas, then `tool_call({ "name", "arguments" })` (or call directly if dynamically loaded) for `bot_items`, `bot_memory_forget`, `bot_send`, `kivio_knowledge_search`, `kivio_thread_*`, `kivio_pending_request`, `kivio_project_*`, `kivio_worktree_*`, `html_preview`, `kivio_preview`, GitHub `pull_request_*` / `ci_*` / `*_issue*`, `request_secret`, `send_to_user`, `kivio_environment_links`, and configured `kivio_web_search` / `kivio_web_fetch` / `kivio_generate_image`."#
+        .to_string()
 }
 
 fn cli_orchestration_prompt(agent_id: Option<&str>) -> String {
@@ -2139,6 +2159,12 @@ async fn cancel_task(
         for (_, child) in &links {
             state.sub_agents.stop_conversation(child);
         }
+        crate::bots::items::on_delegation_settled(
+            app,
+            &result.id,
+            "cancelled",
+            result.error.as_deref(),
+        );
     }
     let mut result = receipt_with_app(app, result)?;
     if cancelled_delegation {
@@ -2350,6 +2376,14 @@ async fn queue_action(
         QueueAction::Edit { id, text } => receipt_with_app(app, queue.edit(source, &id, &text)?),
         QueueAction::Cancel { id } => {
             let cancelled = queue.cancel(source, &id)?;
+            if cancelled.status == QueueStatus::Cancelled && cancelled.is_delegation() {
+                crate::bots::items::on_delegation_settled(
+                    app,
+                    &cancelled.id,
+                    "cancelled",
+                    cancelled.error.as_deref(),
+                );
+            }
             queue.wake_parents(app);
             receipt_with_app(app, cancelled)
         }
@@ -4665,6 +4699,7 @@ mod kivio_agent_delegation_tests {
             vault_environment: &[],
             vault_redactions: None,
             interactive_host: true,
+            allow_secret_env: true,
         };
 
         let ctx = make_ctx(&kivio_parent.id);
@@ -4977,6 +5012,20 @@ mod kivio_agent_delegation_tests {
         let ro_prompt = cli_runtime_instructions(app, &ro_thread);
         assert!(ro_prompt.contains("Read-only"));
         assert!(!ro_prompt.contains("task_cancel"));
+
+        let mut bot_cli = root_cli.clone();
+        bot_cli.bot_id = Some("bot_coordinator_1".into());
+        let bot_cli_prompt = cli_runtime_instructions(app, &bot_cli);
+        assert!(bot_cli_prompt.contains("Bot Coordinator"));
+        assert!(bot_cli_prompt.contains("delegate_task"));
+        assert!(bot_cli_prompt.contains("project_id"));
+        assert!(bot_cli_prompt.contains("worktree"));
+        assert!(bot_cli_prompt.contains("kivio_thread_send"));
+        assert!(!bot_cli_prompt.contains("Ordinary coding tasks need no Kivio-server tools"));
+
+        let mut bot_ro = bot_cli.clone();
+        bot_ro.agent_runtime.external_sandbox = Some("read-only".into());
+        assert!(cli_runtime_instructions(app, &bot_ro).contains("Read-only"));
 
         app.state::<AppState>()
             .update_settings_for_test(|settings| {

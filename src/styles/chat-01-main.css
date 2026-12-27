@@ -159,6 +159,21 @@
 }
 .kv-sidebar-groups {
   overflow-anchor: none;
+  overflow-x: hidden;
+  /* 固定预留右侧 8px 细胶囊滚动条槽，配合左内距 8px 让列表与上方导航/Bots 保持对称 8px 留白，
+     展开分组、分支或 Bots 跨过纵向溢出阈值时行宽不再发生 8px 抽动。 */
+  scrollbar-gutter: stable;
+  padding-inline: 8px 0;
+}
+@media (min-width: 768px) {
+  @supports not (scrollbar-gutter: stable) {
+    .kv-sidebar-groups {
+      overflow-y: scroll;
+    }
+  }
+}
+.kv-sidebar-groups > .kv-reorder-line {
+  right: 0;
 }
 .chat-scroll-viewport.is-navigator-locking {
   /* 锁定期再挡一层，避免系统/插件改滚动节奏 */
@@ -342,7 +357,6 @@
 
 .chat-sidebar-shell.is-collapsed {
   left: 0;
-  transform: translateX(-12px);
 }
 
 /* 右缘拖拽手柄：6px 命中区，hover / 拖动时才露出细线，避免常驻一条分割线。 */

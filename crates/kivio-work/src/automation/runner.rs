@@ -418,6 +418,20 @@ async fn execute_graph(
             hit_until = true;
             continue;
         }
+        let branch_silenced = !node_disabled(&node.data)
+            && incoming
+                .json
+                .get("silenced")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if branch_silenced {
+            if let Some(until) = until_node_id.as_deref() {
+                if reaches(&automation, &node.id, until) {
+                    hit_until = true;
+                }
+            }
+            continue;
+        }
         for next in next_node_ids(&automation, &node.id, handle_hint.as_deref()) {
             if let Some(until) = until_node_id.as_deref() {
                 if !reaches(&automation, &next, until) {
@@ -585,6 +599,12 @@ async fn execute_node(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "Select a Bot for this step".to_string())?
                 .to_string();
+            let environment_id = bot
+                .get("environmentId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+                .map(str::to_string);
             let mode = bot
                 .get("mode")
                 .and_then(Value::as_str)
@@ -607,6 +627,29 @@ async fn execute_node(
                 .get("newTopic")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let silence_on_no_update = mode == "inline"
+                && bot
+                    .get("silenceOnNoUpdate")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            let output_format = (mode == "inline")
+                .then(|| {
+                    bot.get("outputFormat")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .flatten();
+            let output_schema = (mode == "inline" && output_format.as_deref() == Some("json"))
+                .then(|| {
+                    bot.get("outputSchema")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .flatten();
             let output = host
                 .run_bot_node(super::types::BotNodeRequest {
                     automation_id: automation_id.to_string(),
@@ -614,10 +657,14 @@ async fn execute_node(
                     run_id: run_id.to_string(),
                     node_id: node.id.clone(),
                     bot_id,
+                    environment_id,
                     mode,
                     prompt,
                     subject,
                     new_topic,
+                    silence_on_no_update,
+                    output_format,
+                    output_schema,
                 })
                 .await?;
             Ok((output, None))
@@ -1857,5 +1904,160 @@ mod tests {
         assert!(spec["connectionId"].is_null());
         assert!(spec["externalAgentId"].is_null());
         assert!(spec["externalModel"].is_null());
+    }
+
+    #[tokio::test]
+    async fn bot_silence_rule_short_circuits_downstream_while_json_handoff_propagates() {
+        struct BotPipelineHost {
+            dir: std::path::PathBuf,
+            calls: std::sync::Mutex<Vec<(String, Option<String>, String)>>,
+            silent_first: bool,
+        }
+        impl AutomationHost for BotPipelineHost {
+            fn app_data_dir(&self) -> Result<std::path::PathBuf, String> {
+                Ok(self.dir.clone())
+            }
+            fn run_bot_node<'a>(
+                &'a self,
+                req: crate::automation::types::BotNodeRequest,
+            ) -> crate::util::BoxFuture<'a, Result<NodeOutput, String>> {
+                Box::pin(async move {
+                    self.calls.lock().unwrap().push((
+                        req.bot_id.clone(),
+                        req.environment_id.clone(),
+                        req.prompt.clone(),
+                    ));
+                    let raw = if req.bot_id == "bot_patrol" {
+                        if self.silent_first {
+                            "NO_UPDATE: Nothing changed"
+                        } else {
+                            "{\"summary\":\"3 PRs ready\",\"owner\":\"Mac\"}"
+                        }
+                    } else {
+                        "Handled downstream"
+                    };
+                    crate::automation::types::finalize_bot_inline_output(
+                        raw,
+                        req.silence_on_no_update,
+                        req.output_format.as_deref(),
+                        req.output_schema.as_deref(),
+                    )
+                })
+            }
+        }
+
+        let build_auto = || {
+            let trig = node("t", "trigger.manual");
+            let mut b1 = node("b1", "action.bot");
+            b1.data = json!({
+                "bot": {
+                    "botId": "bot_patrol",
+                    "mode": "inline",
+                    "prompt": "Check PRs",
+                    "silenceOnNoUpdate": true,
+                    "outputFormat": "json",
+                    "outputSchema": "{\"summary\":\"\",\"owner\":\"\"}"
+                }
+            });
+            let mut b2 = node("b2", "action.bot");
+            b2.data = json!({
+                "bot": {
+                    "botId": "bot_remote",
+                    "environmentId": "5dd3652c-3870-46c7-8000-c3ed6a33bd99",
+                    "mode": "inline",
+                    "prompt": "Ship: {{json.summary}} on {{nodes.b1#/json/owner}}"
+                }
+            });
+            let mut auto = graph(vec![trig, b1, b2]);
+            auto.edges = vec![
+                FlowEdge {
+                    id: "e1".into(),
+                    source: "t".into(),
+                    target: "b1".into(),
+                    source_handle: None,
+                    target_handle: None,
+                },
+                FlowEdge {
+                    id: "e2".into(),
+                    source: "b1".into(),
+                    target: "b2".into(),
+                    source_handle: None,
+                    target_handle: None,
+                },
+            ];
+            auto
+        };
+
+        // Case 1: Patrol Bot signals NO_UPDATE -> downstream remote Bot is quietly short-circuited!
+        let dir1 = tempfile::tempdir().unwrap();
+        let host1 = BotPipelineHost {
+            dir: dir1.path().to_owned(),
+            calls: Default::default(),
+            silent_first: true,
+        };
+        let mut record1 = AutomationRun {
+            id: "run_silent".into(),
+            automation_id: "auto_1".into(),
+            origin: "manual".into(),
+            status: "running".into(),
+            started_at: "t0".into(),
+            finished_at: None,
+            error: None,
+            nodes: vec![],
+        };
+        let outcome1 = execute_graph(
+            &host1,
+            build_auto(),
+            RunOrigin::Manual,
+            None,
+            "run_silent",
+            None,
+            &mut record1,
+            None,
+        )
+        .await;
+        assert!(matches!(outcome1, GraphOutcome::WorkflowCompleted));
+        assert_eq!(host1.calls.lock().unwrap().len(), 1);
+        assert_eq!(record1.nodes.len(), 2); // trigger + b1 only; b2 never triggered
+
+        // Case 2: Patrol Bot returns structured JSON -> downstream remote Bot receives interpolated JSON fields!
+        let dir2 = tempfile::tempdir().unwrap();
+        let host2 = BotPipelineHost {
+            dir: dir2.path().to_owned(),
+            calls: Default::default(),
+            silent_first: false,
+        };
+        let mut record2 = AutomationRun {
+            id: "run_active".into(),
+            automation_id: "auto_1".into(),
+            origin: "manual".into(),
+            status: "running".into(),
+            started_at: "t0".into(),
+            finished_at: None,
+            error: None,
+            nodes: vec![],
+        };
+        let outcome2 = execute_graph(
+            &host2,
+            build_auto(),
+            RunOrigin::Manual,
+            None,
+            "run_active",
+            None,
+            &mut record2,
+            None,
+        )
+        .await;
+        assert!(matches!(outcome2, GraphOutcome::WorkflowCompleted));
+        let recorded_calls = host2.calls.lock().unwrap().clone();
+        assert_eq!(recorded_calls.len(), 2);
+        assert_eq!(
+            recorded_calls[1],
+            (
+                "bot_remote".to_string(),
+                Some("5dd3652c-3870-46c7-8000-c3ed6a33bd99".to_string()),
+                "Ship: 3 PRs ready on Mac".to_string(),
+            )
+        );
     }
 }

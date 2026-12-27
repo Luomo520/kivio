@@ -32,14 +32,26 @@ export function nodeSummary(type: string, data: FlowNodeData, t: I18n): string {
     }
     case 'action.bot': {
       const english = t.chatAutomationActionBot === 'Bot'
-      const mode = data.bot?.mode === 'handoff'
+      const isHandoff = data.bot?.mode === 'handoff'
+      const mode = isHandoff
         ? (english ? 'Handoff' : '移交对话')
         : (english ? 'Inline' : '流程接力')
-      const rawDetail = data.bot?.mode === 'handoff' && data.bot?.subject?.trim()
+      const envPrefix = data.bot?.environmentId?.trim() && data.bot?.environmentLabel?.trim()
+        ? clip(data.bot.environmentLabel.trim(), 12)
+        : ''
+      const badges: string[] = []
+      if (!isHandoff && data.bot?.outputFormat === 'json') {
+        badges.push('JSON')
+      }
+      if (!isHandoff && data.bot?.silenceOnNoUpdate) {
+        badges.push(english ? 'Silent' : '静默')
+      }
+      const rawDetail = isHandoff && data.bot?.subject?.trim()
         ? data.bot.subject
         : (data.bot?.prompt ?? '')
-      const detail = clip(rawDetail, 18)
-      return detail && detail !== '{{output}}' ? `${mode} · ${detail}` : mode
+      const detail = clip(rawDetail, 16)
+      const head = [envPrefix, mode, ...badges].filter(Boolean).join(' · ')
+      return detail && detail !== '{{output}}' ? `${head} · ${detail}` : head
     }
     case 'action.agent':
       return ''

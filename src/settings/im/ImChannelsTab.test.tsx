@@ -1,7 +1,8 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { setEnvironmentCapabilities } from '../../api/environmentView'
+import { selectEnvironmentView, setEnvironmentCapabilities } from '../../api/environmentView'
+import { setBotsSnapshotLocal } from '../../api/botsSnapshotCache'
 import { api } from '../../api/tauri'
 import { ImChannelsTab } from './ImChannelsTab'
 import { BotImSection } from './BotImSection'
@@ -976,5 +977,55 @@ describe('Settings ImChannelsTab & BotImSection', () => {
       resolveTest({ ok: true, message: 'Stale OK' })
     })
     expect(screen.queryByText('Stale OK')).toBeNull()
+  })
+
+  it('re-fetches IM snapshot on environment switch and shares bots cache with botsStore', async () => {
+    const remoteSnapshot: ImSnapshot = {
+      channels: [
+        {
+          ...SAMPLE_SNAPSHOT.channels[0],
+          id: 'im_remote_1',
+          displayName: '远端宿主 · 飞书渠道',
+          botId: 'bot_remote',
+          botName: '远端助理',
+        },
+      ],
+      pairings: [],
+    }
+    const remoteBot: BotSummary = {
+      ...SAMPLE_BOTS[0],
+      id: 'bot_remote',
+      slug: 'remote',
+      name: '远端助理',
+    }
+    vi.mocked(api.imSnapshot)
+      .mockResolvedValueOnce(SAMPLE_SNAPSHOT)
+      .mockResolvedValueOnce(remoteSnapshot)
+    vi.mocked(api.botsGetSnapshot)
+      .mockResolvedValueOnce({ bots: SAMPLE_BOTS })
+      .mockResolvedValueOnce({ bots: [remoteBot] })
+
+    try {
+      render(<ImChannelsTab lang="zh" />)
+      expect(await screen.findByText('飞书 · 小K')).toBeVisible()
+
+      await act(async () => {
+        selectEnvironmentView('remote-im-host', false)
+      })
+
+      expect(await screen.findByText('远端宿主 · 飞书渠道')).toBeVisible()
+      expect(screen.queryByText('飞书 · 小K')).toBeNull()
+
+      // Updating the shared bots cache reflects immediately in ImChannelsTab without another fetch.
+      const beforeCalls = vi.mocked(api.botsGetSnapshot).mock.calls.length
+      await act(async () => {
+        setBotsSnapshotLocal({ bots: [{ ...remoteBot, name: '实时同步助理' }] })
+      })
+      expect(vi.mocked(api.botsGetSnapshot).mock.calls.length).toBe(beforeCalls)
+    } finally {
+      await act(async () => {
+        selectEnvironmentView('', true)
+      })
+    }
   })
 })

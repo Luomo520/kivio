@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { BadgeCheck, Clock, Compass, Eye, FileCheck2, Sparkles, X } from 'lucide-react'
+import { BadgeCheck, Clock, Compass, Eye, FileCheck2, ShieldBan, Sparkles, X } from 'lucide-react'
 import { api } from '../../api/tauri'
 import type { BotTemplate, BotTemplateCategory } from '../../api/botContracts'
 import { Button, IconButton } from '../../components/Button'
@@ -8,11 +8,22 @@ import { notifyError } from '../../components/appNoticeStore'
 import { BotAvatar } from './BotAvatar'
 import { botErrorMessage, resolveBotInkColor } from './botsStore'
 
+const CATEGORY_ORDER: readonly ('all' | BotTemplateCategory)[] = [
+  'all',
+  'collaboration',
+  'engineering',
+  'research',
+  'content',
+  'operations',
+]
+
 const CATEGORY_LABELS: Record<'all' | BotTemplateCategory, string> = {
   all: '全部',
-  daily: '日常与效率',
-  coding: '研发与项目',
-  content: '内容与数据',
+  collaboration: 'AI 协作',
+  engineering: '研发设计',
+  research: '调研数据',
+  content: '内容社群',
+  operations: '财务事务',
 }
 
 export function BotTemplatesModal({
@@ -57,11 +68,16 @@ export function BotTemplatesModal({
       if (category !== 'all' && tpl.category !== category) return false
       if (!q) return true
       return (
-        tpl.name.toLowerCase().includes(q)
+        tpl.id.toLowerCase().includes(q)
+        || tpl.name.toLowerCase().includes(q)
         || tpl.line.toLowerCase().includes(q)
         || tpl.purpose.toLowerCase().includes(q)
         || tpl.watches.toLowerCase().includes(q)
         || tpl.does.toLowerCase().includes(q)
+        || (tpl.boundaries ?? []).some((b) => b.toLowerCase().includes(q))
+        || tpl.skills.some(
+          (s) => s.name.toLowerCase().includes(q) || s.line.toLowerCase().includes(q),
+        )
       )
     })
   }, [templates, category, query])
@@ -121,7 +137,7 @@ export function BotTemplatesModal({
             placeholder="搜索模板职责…"
           />
           <div className="flex flex-wrap gap-1">
-            {(['all', 'daily', 'coding', 'content'] as const).map((cat) => {
+            {CATEGORY_ORDER.map((cat) => {
               const active = category === cat
               return (
                 <button
@@ -237,7 +253,7 @@ export function BotTemplatesModal({
                   <BadgeCheck size={15} className="shrink-0 text-accent" aria-label="内置精选模板" />
                 </div>
                 <p className="mt-0.5 text-[12px] text-[var(--text-muted)]">
-                  {CATEGORY_LABELS[activeTemplate.category]}
+                  {CATEGORY_LABELS[activeTemplate.category] ?? activeTemplate.category}
                 </p>
               </div>
             </div>
@@ -283,6 +299,21 @@ export function BotTemplatesModal({
                     </span>
                     <span className="text-[var(--text)]">{activeTemplate.reports}</span>
                   </div>
+                  {(activeTemplate.boundaries?.length ?? 0) > 0 && (
+                    <div className="grid grid-cols-[84px_minmax(0,1fr)] items-baseline gap-3 py-2.5">
+                      <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text-muted)]">
+                        <ShieldBan size={13} className="shrink-0" />
+                        <span>边界禁忌</span>
+                      </span>
+                      <ul className="space-y-1 text-[var(--text)]">
+                        {activeTemplate.boundaries!.map((rule, idx) => (
+                          <li key={idx} className="leading-relaxed">
+                            {rule}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
               )}
 

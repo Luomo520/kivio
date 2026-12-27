@@ -64,6 +64,13 @@ fn main_tools(settings: &Settings, mode: Mode) -> Vec<ChatToolDefinition> {
         append_goal_tools(&mut tools, None);
     }
     move_mcp_tools_to_end(&mut tools);
+    crate::chat::code_exec::maybe_mount_tool(
+        &mut tools,
+        settings.chat_tools.code_mode,
+        chat_mode,
+        false,
+        false,
+    );
     crate::chat::tool_on_demand::configure_tools(&mut tools, settings.chat_tools.tools_on_demand);
     tools
 }
@@ -144,7 +151,6 @@ const AGENT_TOOLS: &[&str] = &[
     "bash",
     "bash_output",
     "kill_background",
-    "present_artifacts",
     "html_render",
     "html_preview",
     "kivio_inspect",
@@ -178,7 +184,6 @@ const PLAN_TOOLS: &[&str] = &[
     "grep",
     "glob",
     "bash_output",
-    "present_artifacts",
     "html_render",
     "html_preview",
     "kivio_inspect",
@@ -197,7 +202,6 @@ const CHAT_TOOLS: &[&str] = &[
 ];
 const SUBAGENT_GENERAL_TOOLS: &[&str] = &[
     "web_fetch",
-    "automation",
     "read",
     "grep",
     "glob",
@@ -206,14 +210,62 @@ const SUBAGENT_GENERAL_TOOLS: &[&str] = &[
     "bash",
     "bash_output",
     "kill_background",
-    "present_artifacts",
+    "skill",
+];
+const SUBAGENT_EXPLORE_TOOLS: &[&str] = &["web_fetch", "read", "grep", "glob", "skill"];
+
+const DEFERRED_NATIVE_NAMES: &[&str] = &[
+    "automation",
+    "bash_output",
+    "kill_background",
     "html_render",
     "html_preview",
     "kivio_inspect",
     "kivio_configure",
-    "skill",
+    "orchestrator_capabilities",
+    "create_threads",
+    "kivio_thread_list",
+    "kivio_thread_read",
+    "kivio_thread_send",
+    "kivio_thread_wait",
+    "kivio_thread_interrupt",
+    "kivio_pending_request",
+    "schedule",
 ];
-const SUBAGENT_EXPLORE_TOOLS: &[&str] = &["web_fetch", "read", "grep", "glob", "skill"];
+
+fn with_meta_tools<'a>(base: &[&'a str], enabled: bool, include_code_exec: bool) -> Vec<&'a str> {
+    let has_deferred = enabled && base.iter().any(|name| DEFERRED_NATIVE_NAMES.contains(name));
+    if !has_deferred && !include_code_exec {
+        return base.to_vec();
+    }
+    let mut out = Vec::with_capacity(base.len() + 3);
+    let mut inserted = false;
+    for &name in base {
+        if !inserted
+            && (crate::chat::goal::is_goal_tool_name(name)
+                || name == "schedule"
+                || name == "orchestrator_capabilities")
+        {
+            if include_code_exec {
+                out.push("code_exec");
+            }
+            if has_deferred {
+                out.extend(["tool_search", "tool_call"]);
+            }
+            inserted = true;
+        }
+        out.push(name);
+    }
+    if !inserted {
+        if include_code_exec {
+            out.push("code_exec");
+        }
+        if has_deferred {
+            out.extend(["tool_search", "tool_call"]);
+        }
+    }
+    out
+}
 
 /// Default settings, no MCP servers, no search provider, memory off.
 /// Run with `--nocapture` to print per-tool cost for before/after comparisons.
@@ -223,26 +275,35 @@ fn default_tool_list_baseline() {
         let mut settings = Settings::default();
         settings.chat_tools.tools_on_demand = enabled;
         let agent_goal: Vec<&str> = AGENT_TOOLS.iter().chain(GOAL_TOOLS).copied().collect();
-        for (label, tools, expected) in [
-            ("agent", main_tools(&settings, Mode::Agent), AGENT_TOOLS),
+        for (label, tools, base_expected, include_code_exec) in [
+            (
+                "agent",
+                main_tools(&settings, Mode::Agent),
+                AGENT_TOOLS,
+                true,
+            ),
             (
                 "agent+goal",
                 main_tools(&settings, Mode::AgentGoal),
                 agent_goal.as_slice(),
+                true,
             ),
-            ("plan", main_tools(&settings, Mode::Plan), PLAN_TOOLS),
-            ("chat", main_tools(&settings, Mode::Chat), CHAT_TOOLS),
+            ("plan", main_tools(&settings, Mode::Plan), PLAN_TOOLS, true),
+            ("chat", main_tools(&settings, Mode::Chat), CHAT_TOOLS, false),
             (
                 "subagent:general",
                 sub_agent_tools(&settings, "general"),
                 SUBAGENT_GENERAL_TOOLS,
+                false,
             ),
             (
                 "subagent:explore",
                 sub_agent_tools(&settings, "explore"),
                 SUBAGENT_EXPLORE_TOOLS,
+                false,
             ),
         ] {
+            let expected = with_meta_tools(base_expected, enabled, include_code_exec);
             assert_eq!(names(&tools), expected, "{label} executable set changed");
             let listed: Vec<_> = tools
                 .iter()
@@ -252,30 +313,7 @@ fn default_tool_list_baseline() {
             let expected_listed: Vec<_> = expected
                 .iter()
                 .copied()
-                .filter(|name| {
-                    !enabled
-                        || !matches!(label, "agent" | "agent+goal" | "subagent:general")
-                        || ![
-                            "automation",
-                            "bash_output",
-                            "kill_background",
-                            "present_artifacts",
-                            "html_render",
-                            "html_preview",
-                            "kivio_inspect",
-                            "kivio_configure",
-                            "orchestrator_capabilities",
-                            "create_threads",
-                            "kivio_thread_list",
-                            "kivio_thread_read",
-                            "kivio_thread_send",
-                            "kivio_thread_wait",
-                            "kivio_thread_interrupt",
-                            "kivio_pending_request",
-                            "schedule",
-                        ]
-                        .contains(name)
-                })
+                .filter(|name| !enabled || !DEFERRED_NATIVE_NAMES.contains(name))
                 .collect();
             report(&format!("{label} (on-demand={enabled})"), &listed);
             let catalog = crate::chat::tool_on_demand::catalog(&tools);
@@ -290,8 +328,11 @@ fn default_tool_list_baseline() {
                 expected_listed,
                 "{label} declared tool list changed"
             );
-            if enabled && label == "agent" {
-                assert!(tool_cost(&listed).0 < tool_cost(&tools).0 * 3 / 4);
+            if enabled && matches!(label, "agent" | "plan" | "chat") {
+                assert!(
+                    tool_cost(&listed).0 < tool_cost(&tools).0 * 3 / 4,
+                    "{label} on-demand should save >25% declared schema tokens"
+                );
             }
         }
     }
@@ -354,4 +395,28 @@ fn mcp_discovery_preserves_non_mcp_prefix_and_tool_set() {
         move_mcp_tools_to_end(&mut tools);
         assert_eq!(serde_json::to_value(&tools).unwrap(), once);
     }
+}
+
+#[test]
+fn code_mode_toggle_controls_code_exec_and_preserves_prefix_order() {
+    let mut settings = Settings::default();
+    let enabled_tools = main_tools(&settings, Mode::Agent);
+    let ce_pos = enabled_tools
+        .iter()
+        .position(|t| t.name == "code_exec")
+        .expect("code_exec mounted by default in Agent mode");
+    let ts_pos = enabled_tools
+        .iter()
+        .position(|t| t.name == "tool_search")
+        .expect("tool_search mounted");
+    assert!(
+        ce_pos < ts_pos,
+        "code_exec must be pinned before tool_search/tool_call and volatile tail tools"
+    );
+
+    settings.chat_tools.code_mode = false;
+    let disabled_tools = main_tools(&settings, Mode::Agent);
+    assert!(!disabled_tools.iter().any(|t| t.name == "code_exec"));
+    let plan_disabled = main_tools(&settings, Mode::Plan);
+    assert!(!plan_disabled.iter().any(|t| t.name == "code_exec"));
 }

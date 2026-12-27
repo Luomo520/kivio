@@ -3,9 +3,10 @@ import { AlertCircle, AlertTriangle, ChevronDown, Plus, Sparkles, X } from 'luci
 import { useLang, useT } from '../../components/i18n'
 import { Button, IconButton } from '../../components/Button'
 import { Select, TextArea } from '../../settings/public/controls'
-import { BotAvatar, resolveBotByRef, useBotsSnapshot } from '../public/bots'
+import { BotAvatar } from '../public/bots'
 import { catalogEntry, nodeVisualTone } from './nodeCatalog'
 import { slotForNodeType } from './agentModel'
+import { useAutomationBotDirectory } from './useAutomationBotDirectory'
 import { dataFields, insertReference, templateFields, upstreamNodes } from './workflowData'
 import type { Automation, AutomationRun, FlowNode, NodeOutput, ValidationIssue } from '../../api/automationContracts'
 import { isAttachmentType, isStepType, isTriggerType } from './nodeSemantics'
@@ -37,21 +38,22 @@ export function WorkflowWorkbench({ graph, node, run, running, issues, onChange,
   const [target, setTarget] = useState('')
   const [pending, setPending] = useState(false)
 
-  const { bots } = useBotsSnapshot()
+  const { resolveBot } = useAutomationBotDirectory({ active: node.type === 'action.bot' })
   const entry = catalogEntry(node.type)
   const Icon = entry?.icon
   const tone = nodeVisualTone(node.type)
-  const selectedBot = node.type === 'action.bot' && node.data.bot?.botId
-    ? resolveBotByRef(bots, { id: node.data.bot.botId, name: node.data.bot.botId }) ?? null
-    : null
+  const selectedBot = node.type === 'action.bot' ? resolveBot(node.data.bot) : null
   const slot = slotForNodeType(node.type)
-  const kind = isTriggerType(node.type)
+  const baseKind = isTriggerType(node.type)
     ? t.chatAutomationKindTrigger
     : String(node.type).startsWith('logic.')
       ? t.chatAutomationKindLogic
       : slot
         ? t.chatAutomationKindSlot
         : t.chatAutomationKindAction
+  const kind = selectedBot?.isRemote && selectedBot.environmentLabel
+    ? `${baseKind} · ${selectedBot.environmentLabel}`
+    : baseKind
 
   const ownerId = isAttachmentType(node.type)
     ? graph.edges.find((edge) => edge.source === node.id)?.target ?? node.id : node.id
@@ -179,7 +181,14 @@ export function WorkflowWorkbench({ graph, node, run, running, issues, onChange,
                   ) : (
                     ancestors.map((source) => {
                       const result = run?.nodes.find((item) => item.nodeId === source.id)?.result ?? cached?.sources?.[source.id]
-                      const data = result ? { text: result.text, json: result.json } : null
+                      const schemaSample = !result && source.type === 'action.bot' && source.data.bot?.mode !== 'handoff' && source.data.bot?.outputFormat === 'json'
+                        ? deriveSchemaPreview(source.data.bot.outputSchema)
+                        : null
+                      const data = result
+                        ? { text: result.text, json: result.json }
+                        : schemaSample
+                          ? { text: undefined, json: schemaSample }
+                          : null
                       const options = data ? dataFields(data).filter((field) => field.pointer) : [{ pointer: '/text', value: undefined }, { pointer: '/json', value: undefined }]
                       return (
                         <details key={source.id} className="kv-workbench-source">
@@ -291,6 +300,26 @@ export function WorkflowWorkbench({ graph, node, run, running, issues, onChange,
       </div>
     </div>
   )
+}
+
+function deriveSchemaPreview(rawSchema?: string): Record<string, unknown> | null {
+  const trimmed = rawSchema?.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = JSON.parse(trimmed) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const obj = parsed as Record<string, unknown>
+    if (obj.properties && typeof obj.properties === 'object' && !Array.isArray(obj.properties)) {
+      const sample: Record<string, unknown> = {}
+      for (const key of Object.keys(obj.properties as Record<string, unknown>)) {
+        sample[key] = undefined
+      }
+      return sample
+    }
+    return obj
+  } catch {
+    return null
+  }
 }
 
 function DataTree({ value, depth = 0 }: { value: unknown; depth?: number }) {

@@ -97,5 +97,35 @@ describe('workflow data mapping', () => {
       severity: 'error',
       message: 'bot.botId is empty; select a Bot for this step',
     }).message).toBe('选择一个数字员工（Bot）')
+
+    const jsonBot = createFlowNode('action.bot', {
+      label: 'JSON Bot',
+      bot: {
+        botId: 'bot_1',
+        environmentId: '11111111-2222-3333-4444-555555555555',
+        mode: 'inline',
+        prompt: 'Analyze',
+        silenceOnNoUpdate: true,
+        outputFormat: 'json',
+        outputSchema: '{bad json',
+      },
+    }, { x: 0, y: 0 })
+    const jsonGraph = {
+      ...createBlankAutomation(),
+      nodes: [trigger, jsonBot],
+      edges: [connectNodes(trigger.id, jsonBot.id)],
+    }
+    expect(workflowIssues(jsonGraph)).toContainEqual(expect.objectContaining({
+      nodeId: jsonBot.id,
+      severity: 'error',
+      message: 'JSON 输出结构定义必须是合法的 JSON 对象（{ ... }）',
+    }))
+    jsonBot.data.bot!.outputSchema = '{"summary":"","riskLevel":"low"}'
+    expect(workflowIssues(jsonGraph).filter((i) => i.nodeId === jsonBot.id)).toHaveLength(0)
+    expect(localizeValidationIssue({
+      nodeId: jsonBot.id,
+      severity: 'error',
+      message: 'bot.outputSchema must be a valid JSON object',
+    }).message).toBe('JSON 输出结构定义必须是合法的 JSON 对象（{ ... }）')
   })
 })

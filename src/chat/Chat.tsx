@@ -35,6 +35,7 @@ import { createChatPopoutOwnershipOwner } from './chatPopoutOwnershipOwner'
 import { createRunInteractionInbox } from './runInteractionInbox'
 import { createChatSendController, type SendPresentationEvent } from './chatSendController'
 import { BotDirectHistoryProvider, BotDirectHistoryTitlebar } from './bots/BotDirectHistory'
+import { BotGroupInteractionInboxContext } from './bots/group/useBotGroupSeatLive'
 import { createChatRunCommands, type RunCommandPresentationEvent } from './chatRunCommands'
 import { createStreamPreviewOwner } from './streamPreviewOwner'
 import { useExternalSendQueue } from './hooks/useExternalSendQueue'
@@ -44,6 +45,7 @@ import { useComposerDraft } from './hooks/useComposerDraft'
 import { useProjectDevelopment, withHostProjectModel, type ProjectModels } from './projectDevelopment'
 import { useTauriEvent } from './hooks/useTauriEvent'
 import {
+  getRouteBotGroup,
   getRouteConversationId,
   getScheduleRoute,
   hashPath,
@@ -2800,12 +2802,19 @@ const ChatEditor = memo(function ChatEditor({
     runAfterLeavingEditors(() => void handleNewConversation())
   }, [closeMobileDrawer, handleNewConversation, runAfterLeavingEditors])
 
-  const handleSidebarConversationDeleted = useCallback(() => {
+  const handleSidebarConversationDeleted = useCallback((deletedId?: string) => {
     forgetRememberedChatRoute()
     clearDisplayedConversation()
-    // 对话库/中心页删当前会话时只清会话态，别写 #chat 把中心页冲掉
+    // 对话库/中心页删当前会话时只清会话态，别写 #chat 把中心页冲掉；
+    // 删除当前正在查看的 Bot 群聊时主动切回 #chat，避免残留僵尸群页。
     const path = hashPath()
-    if (getRouteConversationId() !== null || path === 'chat' || path === '') {
+    const activeGroup = getRouteBotGroup(path)
+    if (
+      getRouteConversationId() !== null
+      || (activeGroup !== null && (!deletedId || activeGroup.groupId === deletedId))
+      || path === 'chat'
+      || path === ''
+    ) {
       syncConversationRoute(null)
     }
     // 不在这里 refreshSidebar。归档会在 persist 之前就清当前会话；提前 refetch
@@ -3575,6 +3584,7 @@ const ChatEditor = memo(function ChatEditor({
           />
         )}
 
+        <BotGroupInteractionInboxContext.Provider value={interactionInbox}>
         <ChatRouteKeepAlive
           activeKey={chatView === 'conversation' || chatView === 'settings' ? chatView : 'center'}
           releaseSettings={releaseSettings}
@@ -3647,6 +3657,7 @@ const ChatEditor = memo(function ChatEditor({
           </WorkbenchPaneContext.Provider>
         )}
         </ChatRouteKeepAlive>
+        </BotGroupInteractionInboxContext.Provider>
         {dockMounted && (
           <div className="contents">
             <Suspense fallback={null}>

@@ -88,6 +88,7 @@ prost = "0.14"
 sha2 = "0.10"
 ring = "0.17"
 regex = "1"
+aho-corasick = "1"
 mime_guess = "2"
 percent-encoding = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
@@ -177,6 +178,10 @@ tokio-util = { workspace = true, features = ["codec", "io"] }
 scraper = "0.23"
 html-escape = "0.2"
 regex = { workspace = true }
+aho-corasick = { workspace = true }
+# Code Mode JS 沙箱（QuickJS-NG）：固定版本，使用内置预生成 bindings（不开 bindgen），
+# 保持默认 libc 分配器（不开 rust-alloc）以确保 set_memory_limit 严格生效。
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std"] }
 tree-sitter = "0.26.13"
 tree-sitter-javascript = "0.25.0"
 tree-sitter-python = "0.25.0"

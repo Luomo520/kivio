@@ -6,7 +6,11 @@ export interface GroupMemberOption {
   slug?: string | null
 }
 
-const EVERYONE_ALIASES = ['everyone', '所有人', '全体成员', '全体'] as const
+const EVERYONE_ALIASES = ['everyone', '所有人', '全体成员', '全体', 'all'] as const
+
+function isAtSign(ch: string | undefined): boolean {
+  return ch === '@' || ch === '＠'
+}
 
 function isWordAscii(ch: string | undefined): boolean {
   if (!ch) return false
@@ -22,17 +26,52 @@ function isWordAscii(ch: string | undefined): boolean {
 
 function isMentionPrefixBoundary(prev: string | undefined): boolean {
   if (!prev) return true
-  if (isWordAscii(prev) || prev === '/' || prev === '@' || prev === '.') return false
-  return true
-}
-
-function isMentionSuffixBoundary(matched: string, next: string | undefined): boolean {
-  if (!next) return true
-  const endsWithAsciiWord = isWordAscii(matched[matched.length - 1])
-  if (endsWithAsciiWord && (isWordAscii(next) || next === '/' || next === '.')) {
+  if (
+    isWordAscii(prev)
+    || prev === '/'
+    || prev === '@'
+    || prev === '＠'
+    || prev === '.'
+    || prev === '='
+    || prev === '#'
+  ) {
     return false
   }
   return true
+}
+
+function isStrongEnd(after: string): boolean {
+  if (!after) return true
+  const first = after[0]
+  if (first === '.') {
+    const next = after[1]
+    return !next || /\s/.test(next)
+  }
+  return /\s/.test(first) || ',:;!?)]'.includes(first)
+}
+
+function isCjkOrFullwidthGluedEnd(after: string): boolean {
+  if (!after) return false
+  const code = after.charCodeAt(0)
+  return (
+    code === 0xff0c // ，
+    || code === 0x3001 // 、
+    || code === 0x3002 // 。
+    || code === 0xff1a // ：
+    || code === 0xff1b // ；
+    || code === 0xff01 // ！
+    || code === 0xff1f // ？
+    || code === 0xff09 // ）
+    || code === 0x3011 // 】
+    || (code >= 0x3040 && code <= 0x30ff)
+    || (code >= 0x3400 && code <= 0x4dbf)
+    || (code >= 0x4e00 && code <= 0x9fff)
+    || (code >= 0xac00 && code <= 0xd7af)
+  )
+}
+
+function isLeadingSeparator(ch: string): boolean {
+  return /\s/.test(ch) || ',:!?，、：！？'.includes(ch)
 }
 
 /**
@@ -42,7 +81,9 @@ function isMentionSuffixBoundary(matched: string, next: string | undefined): boo
  */
 export function blankUnaddressedSpans(text: string): string {
   if (!text) return ''
-  let out = text.replace(/<quoted_room_history[\s\S]*?<\/quoted_room_history>/gi, (m) => ' '.repeat(m.length))
+  let out = text.replace(/<quoted_room_history[\s\S]*?(?:<\/quoted_room_history>|$)/gi, (m) =>
+    m.replace(/[^\r\n]/g, ' '),
+  )
 
   const lines = out.split('\n')
   let inFence = false
@@ -60,106 +101,223 @@ export function blankUnaddressedSpans(text: string): string {
         inFence = false
         fenceChar = ''
       }
-      lines[i] = ' '.repeat(line.length)
+      lines[i] = line.replace(/[^\r]/g, ' ')
       continue
     }
     if (inFence || trimmed.startsWith('>')) {
-      lines[i] = ' '.repeat(line.length)
+      lines[i] = line.replace(/[^\r]/g, ' ')
     }
   }
   out = lines.join('\n')
 
   // 行内代码
   out = out.replace(/`[^`\n]+`/g, (m) => ' '.repeat(m.length))
-  // 英文与中文双引号单行引述
-  out = out.replace(/"[^"\n]{1,240}"/g, (m) => ' '.repeat(m.length))
-  out = out.replace(/“[^”\n]{1,240}”/g, (m) => ' '.repeat(m.length))
-  // `@/path` 或 `@./path` 文件引用
-  out = out.replace(/@(?:\.{0,2}\/|[A-Za-z]:\\)\S+/g, (m) => ' '.repeat(m.length))
+  // 英文与中文双引号引述
+  out = out.replace(/"[^"\n]+"/g, (m) => ' '.repeat(m.length))
+  out = out.replace(/“[^”]+”/g, (m) => m.replace(/[^\r\n]/g, ' '))
+  // `@/path`、`@~/path`、`@./path`、`@../path`、`@\path` 或 `@C:\path` 文件引用
+  out = out.replace(/@(?:~\/|\.{0,2}\/|\\|[A-Za-z]:[/\\])\S+/g, (m) => ' '.repeat(m.length))
 
   return out
+}
+
+export interface ParsedMentionSpan {
+  start: number
+  end: number
+  leading: boolean
+  kind: 'member' | 'everyone' | 'ambiguous' | 'unknown'
+  botId?: string
+}
+
+export function scanGroupMentions(
+  text: string,
+  members: readonly GroupMemberOption[],
+): ParsedMentionSpan[] {
+  const cleaned = blankUnaddressedSpans(text)
+  if (!cleaned.includes('@') && !cleaned.includes('＠')) {
+    return []
+  }
+
+  const memberAliases: Array<{ botId: string; lower: string }> = []
+  for (const member of members) {
+    const name = member.name.trim()
+    if (name) {
+      memberAliases.push({ botId: member.botId, lower: name.toLowerCase() })
+    }
+    const slug = member.slug?.trim()
+    if (slug && slug.toLowerCase() !== name.toLowerCase()) {
+      memberAliases.push({ botId: member.botId, lower: slug.toLowerCase() })
+    }
+  }
+
+  const lower = cleaned.toLowerCase()
+  const mentions: ParsedMentionSpan[] = []
+  let leadingEnd: number | null = 0
+
+  let i = 0
+  while (i < cleaned.length) {
+    const ch = cleaned[i]
+    if (!isAtSign(ch)) {
+      i += 1
+      continue
+    }
+    const prevEnd = mentions.length > 0 ? mentions[mentions.length - 1].end : undefined
+    if (prevEnd !== undefined && i < prevEnd) {
+      i += 1
+      continue
+    }
+    const prev = i > 0 && prevEnd !== i ? cleaned[i - 1] : undefined
+    if (!isMentionPrefixBoundary(prev)) {
+      i += 1
+      continue
+    }
+
+    let leading = false
+    if (leadingEnd !== null) {
+      leading = true
+      for (let k = leadingEnd; k < i; k++) {
+        if (!isLeadingSeparator(cleaned[k])) {
+          leading = false
+          break
+        }
+      }
+    }
+
+    const afterAt = i + 1
+    let longestSpelled = 0
+    let strongLen: number | null = null
+    const strongIds: string[] = []
+    let gluedLen: number | null = null
+    const gluedIds: string[] = []
+
+    for (const alias of memberAliases) {
+      if (!lower.startsWith(alias.lower, afterAt)) continue
+      const consumed = alias.lower.length
+      if (consumed > longestSpelled) longestSpelled = consumed
+      const after = cleaned.slice(afterAt + consumed)
+      if (isStrongEnd(after)) {
+        if (strongLen === null || consumed > strongLen) {
+          strongLen = consumed
+          strongIds.length = 0
+          strongIds.push(alias.botId)
+        } else if (consumed === strongLen && !strongIds.includes(alias.botId)) {
+          strongIds.push(alias.botId)
+        }
+      } else if (consumed >= longestSpelled && isCjkOrFullwidthGluedEnd(after)) {
+        if (gluedLen === null || consumed > gluedLen) {
+          gluedLen = consumed
+          gluedIds.length = 0
+          gluedIds.push(alias.botId)
+        } else if (consumed === gluedLen && !gluedIds.includes(alias.botId)) {
+          gluedIds.push(alias.botId)
+        }
+      }
+    }
+
+    const useGlued = gluedLen !== null && gluedLen === longestSpelled && longestSpelled > 0
+    const bestLen = useGlued ? gluedLen : strongLen
+    const bestIds = useGlued ? gluedIds : strongIds
+
+    let broadcastLen: number | null = null
+    for (const token of EVERYONE_ALIASES) {
+      const tokenLower = token.toLowerCase()
+      if (!lower.startsWith(tokenLower, afterAt)) continue
+      const consumed = tokenLower.length
+      const after = cleaned.slice(afterAt + consumed)
+      if (isStrongEnd(after) || (consumed >= longestSpelled && isCjkOrFullwidthGluedEnd(after))) {
+        broadcastLen = broadcastLen === null ? consumed : Math.max(broadcastLen, consumed)
+      }
+    }
+
+    let span: ParsedMentionSpan
+    if (broadcastLen !== null && bestLen === null) {
+      span = { start: i, end: afterAt + broadcastLen, leading, kind: 'everyone' }
+    } else if (bestLen !== null) {
+      const clashWithBroadcast = broadcastLen === bestLen
+      span = bestIds.length > 1 || clashWithBroadcast
+        ? { start: i, end: afterAt + bestLen, leading, kind: 'ambiguous' }
+        : { start: i, end: afterAt + bestLen, leading, kind: 'member', botId: bestIds[0] }
+    } else {
+      let end = afterAt
+      while (end < cleaned.length && !/\s/.test(cleaned[end]) && !isAtSign(cleaned[end])) {
+        end += 1
+      }
+      span = { start: i, end, leading, kind: 'unknown' }
+    }
+
+    leadingEnd = span.leading ? span.end : null
+    mentions.push(span)
+    i = Math.max(afterAt, span.end)
+  }
+
+  return mentions
 }
 
 export function parseGroupMentions(
   text: string,
   members: readonly GroupMemberOption[],
 ): { everyone: boolean; botIds: string[] } {
-  const cleaned = blankUnaddressedSpans(text)
-  if (!cleaned.includes('@') && !cleaned.includes('＠')) {
-    return { everyone: false, botIds: [] }
-  }
-
-  const candidates: Array<{ token: string; tokenLower: string; kind: 'everyone' | 'bot'; botId?: string }> = []
-  for (const alias of EVERYONE_ALIASES) {
-    candidates.push({ token: alias, tokenLower: alias.toLowerCase(), kind: 'everyone' })
-  }
-  for (const member of members) {
-    const name = member.name.trim()
-    if (name) {
-      candidates.push({ token: name, tokenLower: name.toLowerCase(), kind: 'bot', botId: member.botId })
-    }
-    const slug = member.slug?.trim()
-    if (slug && slug.toLowerCase() !== name.toLowerCase()) {
-      candidates.push({ token: slug, tokenLower: slug.toLowerCase(), kind: 'bot', botId: member.botId })
-    }
-  }
-  candidates.sort((a, b) => b.token.length - a.token.length)
-
-  const lower = cleaned.toLowerCase()
+  const spans = scanGroupMentions(text, members)
   let everyone = false
   const botIds: string[] = []
   const seen = new Set<string>()
+  for (const span of spans) {
+    if (span.kind === 'everyone') {
+      everyone = true
+    } else if (span.kind === 'member' && span.botId && !seen.has(span.botId)) {
+      seen.add(span.botId)
+      botIds.push(span.botId)
+    }
+  }
+  return { everyone, botIds }
+}
 
-  let i = 0
-  while (i < cleaned.length) {
-    const ch = cleaned[i]
-    if (ch !== '@' && ch !== '＠') {
-      i += 1
-      continue
+function detectCompactCommand(
+  rawText: string,
+  mentions: readonly ParsedMentionSpan[],
+): { at: number; instructions: string | null } | null {
+  const skipSeparators = (from: number): number => {
+    let idx = from
+    while (idx < rawText.length && isLeadingSeparator(rawText[idx])) {
+      idx += 1
     }
-    const prev = i > 0 ? cleaned[i - 1] : undefined
-    if (!isMentionPrefixBoundary(prev)) {
-      i += 1
-      continue
-    }
-    const afterAt = i + 1
-    let matchedLen = 0
-    for (const cand of candidates) {
-      if (!cand.tokenLower) continue
-      if (!lower.startsWith(cand.tokenLower, afterAt)) continue
-      const endPos = afterAt + cand.token.length
-      const next = endPos < cleaned.length ? cleaned[endPos] : undefined
-      if (!isMentionSuffixBoundary(cand.token, next)) continue
-      if (cand.kind === 'everyone') {
-        everyone = true
-      } else if (cand.botId && !seen.has(cand.botId)) {
-        seen.add(cand.botId)
-        botIds.push(cand.botId)
-      }
-      matchedLen = cand.token.length
-      break
-    }
-    i = matchedLen > 0 ? afterAt + matchedLen : afterAt
+    return idx
   }
 
-  return { everyone, botIds }
+  let cursor = skipSeparators(0)
+  for (const m of mentions) {
+    if (m.start === cursor && m.kind !== 'unknown') {
+      cursor = skipSeparators(m.end)
+    }
+  }
+
+  const tail = rawText.slice(cursor)
+  if (!tail.toLowerCase().startsWith('/compact')) {
+    return null
+  }
+  const rest = tail.slice('/compact'.length)
+  if (rest && !/^\s/.test(rest)) {
+    return null
+  }
+  const instructions = rest.trim()
+  return {
+    at: cursor,
+    instructions: instructions.length > 0 ? instructions : null,
+  }
 }
 
 export function parseGroupCompactCommand(
   text: string,
+  members: readonly GroupMemberOption[] = [],
 ): { isCompact: boolean; instructions: string | null } {
-  const trimmed = text.trim()
-  if (!trimmed.toLowerCase().startsWith('/compact')) {
+  const mentions = members.length > 0 ? scanGroupMentions(text, members) : []
+  const detected = detectCompactCommand(text, mentions)
+  if (!detected) {
     return { isCompact: false, instructions: null }
   }
-  const rest = trimmed.slice('/compact'.length)
-  if (rest && !/^\s/.test(rest)) {
-    return { isCompact: false, instructions: null }
-  }
-  const instructions = rest.trim()
   return {
     isCompact: true,
-    instructions: instructions.length > 0 ? instructions : null,
+    instructions: detected.instructions,
   }
 }
 
@@ -176,31 +334,42 @@ export function computeGroupDraftAudience(
   members: readonly GroupMemberOption[],
   replyMode: BotGroupReplyMode,
 ): GroupDraftAudience {
-  const compact = parseGroupCompactCommand(text)
-  const mentions = parseGroupMentions(compact.isCompact ? (compact.instructions ?? '') : text, members)
+  const allSpans = scanGroupMentions(text, members)
+  const compact = detectCompactCommand(text, allSpans)
+  const cutoff = compact ? compact.at : Number.POSITIVE_INFINITY
+  const effectiveSpans = allSpans.filter((m) => m.start < cutoff)
   const allIds = members.map((m) => m.botId)
 
-  if (mentions.everyone) {
-    return {
-      isCompact: compact.isCompact,
-      compactInstructions: compact.instructions,
-      explicitMention: true,
-      everyone: true,
-      botIds: allIds,
+  let everyone = false
+  const explicitIds: string[] = []
+  const seen = new Set<string>()
+  for (const span of effectiveSpans) {
+    if (span.kind === 'everyone') {
+      everyone = true
+      for (const id of allIds) {
+        if (!seen.has(id)) {
+          seen.add(id)
+          explicitIds.push(id)
+        }
+      }
+    } else if (span.kind === 'member' && span.botId && !seen.has(span.botId)) {
+      seen.add(span.botId)
+      explicitIds.push(span.botId)
     }
   }
-  if (mentions.botIds.length > 0) {
+
+  if (explicitIds.length > 0) {
     return {
-      isCompact: compact.isCompact,
-      compactInstructions: compact.instructions,
+      isCompact: compact !== null,
+      compactInstructions: compact?.instructions ?? null,
       explicitMention: true,
-      everyone: false,
-      botIds: mentions.botIds,
+      everyone,
+      botIds: explicitIds,
     }
   }
 
   // `/compact` 未显式点名时，如果群默认不是单个 bot，则压缩所有席位
-  if (compact.isCompact) {
+  if (compact !== null) {
     if (replyMode.kind === 'bot' && allIds.includes(replyMode.botId)) {
       return {
         isCompact: true,
@@ -229,7 +398,7 @@ export function computeGroupDraftAudience(
     }
   }
   if (replyMode.kind === 'bot') {
-    const target = allIds.includes(replyMode.botId) ? [replyMode.botId] : (allIds[0] ? [allIds[0]] : [])
+    const target = allIds.includes(replyMode.botId) ? [replyMode.botId] : []
     return {
       isCompact: false,
       compactInstructions: null,
