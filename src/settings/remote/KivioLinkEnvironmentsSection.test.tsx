@@ -470,7 +470,7 @@ describe('KivioLinkEnvironmentsSection UI', () => {
       </RemoteWebSessionContext.Provider>,
     )
     expect(screen.getByText(/局域网 Cookie 基础会话/)).toBeTruthy()
-    expect(screen.getByText(/HTTPS\/DPoP/)).toBeTruthy()
+    expect(screen.getByText(/DPoP 或 Kivio Link/)).toBeTruthy()
 
     setEnvironmentCapabilities({ sessionTier: 'owner_full_device', hostPhysicalTools: false })
     rerender(
@@ -731,11 +731,11 @@ describe('KivioLinkEnvironmentsSection UI', () => {
     }
   })
 
-  it('hides empty Advanced settings in Remote Web, gates Add device on secureContext, and offers 1-click relink when environment_unlinked', async () => {
+  it('hides empty Advanced settings in Remote Web, allows Add device on plain HTTP LAN, and offers 1-click relink when environment_unlinked', async () => {
     vi.stubGlobal('isSecureContext', false)
     render(<KivioLinkEnvironmentsSection lang="zh" />)
     expect(screen.queryByText('高级设置')).toBeNull()
-    expect(screen.queryByRole('button', { name: '添加设备' })).toBeNull()
+    expect(screen.getByRole('button', { name: '添加设备' })).toBeTruthy()
     cleanup()
 
     vi.stubGlobal('isSecureContext', true)

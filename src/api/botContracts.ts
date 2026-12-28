@@ -658,6 +658,73 @@ export type BotGroupReplyMode =
   | { kind: 'all' }
   | { kind: 'mentions' }
 
+export interface BotGroupRemoteMember {
+  memberKey: string
+  environmentId: string
+  environmentLabel?: string | null
+  botId: string
+  botName: string
+  avatar?: BotAvatar | null
+  color?: string | null
+  soulSummary?: string | null
+}
+
+export interface BotGroupAttachment {
+  id: string
+  name: string
+  path: string
+  type: 'image' | 'file'
+  mimeType?: string | null
+  sizeBytes?: number | null
+}
+
+export interface BotGroupQuote {
+  messageId: string
+  authorName: string
+  botId?: string | null
+  excerpt: string
+}
+
+export type BotGroupTriggeredBy =
+  | 'owner'
+  | 'peer_bot'
+  | 'schedule'
+  | 'automation'
+  | 'cross_chat'
+  | 'subagent_report'
+
+export interface BotGroupProvenance {
+  triggeredBy: BotGroupTriggeredBy
+  sourceConversationId?: string | null
+  sourceTitle?: string | null
+  scheduleTaskId?: string | null
+  automationId?: string | null
+  note?: boolean
+}
+
+export type BotGroupTaskWaitReason =
+  | 'busy_other_thread'
+  | 'waiting_peer'
+  | 'waiting_paused'
+  | 'waiting_approval'
+  | 'queued'
+  | 'remote_sending'
+
+export interface BotGroupTaskWait {
+  operationId: string
+  botId: string
+  botName: string
+  conversationId: string
+  reason: BotGroupTaskWaitReason
+  detail?: string | null
+}
+
+export interface BotGroupMemoryDocument {
+  content: string
+  signature: string
+  lineCount: number
+}
+
 export interface BotGroupMemberSeat {
   botId: string
   conversationId: string
@@ -667,6 +734,7 @@ export interface BotGroupMemberSeat {
 export interface BotGroupThread {
   id: string
   title?: string | null
+  sourceMessageId?: string | null
   createdAt: number
   members: BotGroupMemberSeat[]
   formerConversationIds?: string[]
@@ -684,6 +752,17 @@ export interface BotGroupRoom {
   revision: number
   sidebarOrder: number
   replyMode: BotGroupReplyMode
+  instructions?: string | null
+  avatar?: BotAvatar | null
+  color?: string | null
+  folders?: string[]
+  isolatedMemory?: boolean
+  archived?: boolean
+  lastReadSequence?: number
+  latestSequence?: number
+  summaryText?: string | null
+  summaryUpToSequence?: number
+  remoteMembers?: BotGroupRemoteMember[]
   members: BotGroupMemberSeat[]
   formerConversationIds?: string[]
   threads: BotGroupThread[]
@@ -730,15 +809,39 @@ export type BotGroupMessageKind =
       hop_count: number
       resumed: boolean
     }
+  | {
+      type: 'cross_chat_brief'
+      source_conversation_id: string
+      source_title?: string | null
+      note: boolean
+    }
+  | {
+      type: 'scheduled_trigger'
+      task_id: string
+      task_name: string
+    }
+  | {
+      type: 'automation_trigger'
+      automation_id: string
+      automation_name: string
+    }
+  | {
+      type: 'peer_assign_synthesis'
+      parent_operation_id: string
+      child_operation_ids: string[]
+    }
 
 export type BotGroupTurnStatus =
   | 'pending'
   | 'waiting_paused'
+  | 'waiting_peer'
   | 'running'
   | 'completed'
   | 'failed'
   | 'stopped'
   | 'revoked'
+
+export type BotGroupRemoteTurnState = 'sending' | 'sent' | 'failed' | 'unknown'
 
 export interface BotGroupTurn {
   operationId: string
@@ -752,6 +855,14 @@ export interface BotGroupTurn {
   reply?: string | null
   peerAnswer?: string | null
   error?: string | null
+  errorCode?: string | null
+  retryCount?: number
+  reassignedFromBotId?: string | null
+  waitingForOperationIds?: string[]
+  subagentIds?: string[]
+  remoteState?: BotGroupRemoteTurnState | null
+  remoteEnvironmentId?: string | null
+  remoteEnvironmentLabel?: string | null
   quiet: boolean
   durationMs?: number | null
   mailed?: string[]
@@ -768,6 +879,9 @@ export interface BotGroupMessage {
   author: BotGroupAuthor
   kind: BotGroupMessageKind
   text: string
+  attachments?: BotGroupAttachment[]
+  quote?: BotGroupQuote | null
+  provenance?: BotGroupProvenance | null
   rootRequestId: string
   rootSequence: number
   hop: number
@@ -779,12 +893,19 @@ export interface BotGroupTranscriptPage {
   room: BotGroupRoom
   messages: BotGroupMessage[]
   hasEarlier: boolean
+  taskWaits?: BotGroupTaskWait[]
 }
 
 export interface BotGroupCreateInput {
   name: string
   botIds: string[]
   replyMode?: BotGroupReplyMode | null
+  instructions?: string | null
+  avatar?: BotAvatar | null
+  color?: string | null
+  folders?: string[] | null
+  isolatedMemory?: boolean | null
+  remoteMembers?: BotGroupRemoteMember[] | null
 }
 
 export interface BotGroupUpdateInput {
@@ -793,6 +914,15 @@ export interface BotGroupUpdateInput {
   name?: string | null
   botIds?: string[] | null
   replyMode?: BotGroupReplyMode | null
+  instructions?: string | null
+  instructionsSet?: boolean
+  avatar?: BotAvatar | null
+  avatarSet?: boolean
+  color?: string | null
+  colorSet?: boolean
+  folders?: string[] | null
+  isolatedMemory?: boolean | null
+  remoteMembers?: BotGroupRemoteMember[] | null
 }
 
 export interface BotGroupSendInput {
@@ -801,6 +931,20 @@ export interface BotGroupSendInput {
   revision: number
   messageId: string
   text: string
+  attachmentPaths?: string[] | null
+  quote?: BotGroupQuote | null
+  operationKey?: string | null
+}
+
+export interface BotGroupSendFromChatInput {
+  groupId: string
+  threadId?: string | null
+  sourceConversationId: string
+  sourceTitle?: string | null
+  brief: string
+  recipients?: string[] | null
+  note?: boolean
+  attachmentPaths?: string[] | null
 }
 
 export interface BotGroupThreadCreated {

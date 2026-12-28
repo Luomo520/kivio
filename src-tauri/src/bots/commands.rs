@@ -635,7 +635,8 @@ pub fn bot_group_room_page(
     before_sequence: Option<i64>,
     limit: Option<usize>,
 ) -> Result<super::groups::BotGroupTranscriptPage, String> {
-    service(&app).store.read_group_room_page(
+    super::groups::read_room_page(
+        &app,
         &group_id,
         thread_id.as_deref(),
         before_sequence,
@@ -694,6 +695,98 @@ pub async fn bot_group_room_continue(
     message_id: String,
 ) -> Result<(), String> {
     super::groups::continue_paused_handoff(&app, &group_id, &message_id).await
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bot_group_room_retry_turn(
+    app: AppHandle,
+    group_id: String,
+    operation_id: String,
+) -> Result<super::groups::BotGroupMessage, String> {
+    super::groups::retry_turn(&app, &group_id, &operation_id).await
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bot_group_room_reassign_turn(
+    app: AppHandle,
+    group_id: String,
+    operation_id: String,
+    new_bot_id: String,
+) -> Result<super::groups::BotGroupMessage, String> {
+    super::groups::reassign_turn(&app, &group_id, &operation_id, &new_bot_id).await
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bot_group_room_archive(
+    app: AppHandle,
+    group_id: String,
+    archived: bool,
+) -> Result<super::groups::BotGroupRoom, String> {
+    super::groups::archive_room(&app, &group_id, archived).await
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bot_group_room_mark_read(
+    app: AppHandle,
+    group_id: String,
+    sequence: Option<i64>,
+) -> Result<super::groups::BotGroupRoom, String> {
+    super::groups::mark_read(&app, &group_id, sequence)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bot_group_room_memory_read(
+    app: AppHandle,
+    group_id: String,
+) -> Result<super::groups::BotGroupMemoryDocument, String> {
+    super::groups::read_group_memory(&app, &group_id)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bot_group_room_memory_write(
+    app: AppHandle,
+    group_id: String,
+    content: String,
+    expected_signature: Option<String>,
+) -> Result<super::groups::BotGroupMemoryDocument, String> {
+    super::groups::write_group_memory(&app, &group_id, &content, expected_signature.as_deref())
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bot_group_thread_fork(
+    app: AppHandle,
+    group_id: String,
+    source_message_id: String,
+    title: Option<String>,
+) -> Result<super::groups::BotGroupThreadCreated, String> {
+    super::groups::fork_thread(&app, &group_id, &source_message_id, title).await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bot_group_room_send_from_chat(
+    app: AppHandle,
+    group_id: String,
+    thread_id: Option<String>,
+    source_conversation_id: String,
+    source_title: Option<String>,
+    brief: String,
+    recipients: Option<Vec<String>>,
+    note: Option<bool>,
+    attachment_paths: Option<Vec<String>>,
+) -> Result<super::groups::BotGroupMessage, String> {
+    super::groups::send_from_chat(
+        &app,
+        &group_id,
+        thread_id.as_deref(),
+        &source_conversation_id,
+        source_title.as_deref(),
+        &brief,
+        recipients.as_deref(),
+        note.unwrap_or(false),
+        attachment_paths.as_deref(),
+    )
+    .await
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]

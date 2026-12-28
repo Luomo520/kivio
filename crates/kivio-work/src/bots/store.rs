@@ -73,8 +73,25 @@ pub struct BotStore {
     managed_files_lock: Mutex<()>,
 }
 
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        const VERBATIM_UNC: &str = r"\\?\UNC\";
+        const VERBATIM: &str = r"\\?\";
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(VERBATIM_UNC) {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(VERBATIM) {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 impl BotStore {
     pub fn open(root: PathBuf) -> Result<Self, String> {
+        let root = strip_windows_verbatim_prefix(root);
         fs::create_dir_all(&root).map_err(|e| format!("create bots root dir: {e}"))?;
         let db_path = root.join("bots.sqlite");
         let mut conn = open_owned_rw(

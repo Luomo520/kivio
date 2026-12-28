@@ -110,6 +110,13 @@ export interface ChatCenterViewportProps {
   registerTasksLeaveGuard: RegisterTaskLeaveGuard
   onCreateTaskByChat: (prompt: string) => void
   automationToolbarHost: HTMLDivElement | null
+  groupToolbarHost?: HTMLDivElement | null
+  groupDockToolbarHost?: HTMLDivElement | null
+  groupInspectorOpen?: boolean
+  groupInspectorWidth?: number
+  onToggleGroupInspector?: () => void
+  onGroupInspectorWidthChange?: (width: number) => void
+  onCloseGroupInspector?: () => void
 }
 
 /**
@@ -158,6 +165,13 @@ export const ChatCenterViewport = memo(function ChatCenterViewport({
   registerTasksLeaveGuard,
   onCreateTaskByChat,
   automationToolbarHost,
+  groupToolbarHost,
+  groupDockToolbarHost,
+  groupInspectorOpen,
+  groupInspectorWidth,
+  onToggleGroupInspector,
+  onGroupInspectorWidthChange,
+  onCloseGroupInspector,
 }: ChatCenterViewportProps) {
   // 中心页（专家/技能/MCP）去掉了整行「返回聊天」顶栏后，窗口顶部不再可拖拽；
   // 且侧栏收起时页面上没有任何展开侧栏/离开中心页的入口（会被困住）。
@@ -324,7 +338,7 @@ export const ChatCenterViewport = memo(function ChatCenterViewport({
 
   if (chatView === 'groups') {
     return (
-      <div key="center" className="chat-motion-view-in chat-center-page relative flex min-h-0 min-w-0 flex-1 flex-col">
+      <div key="center" className="chat-motion-view-in chat-center-page relative flex min-h-0 min-w-0 flex-1 flex-row">
         <Suspense fallback={null}>
           <BotGroupRoomView
             lang={lang}
@@ -332,6 +346,13 @@ export const ChatCenterViewport = memo(function ChatCenterViewport({
             onExpandSidebar={onExpandSidebar}
             onNewConversation={onNewConversation}
             onSelectConversation={onSelectConversation}
+            titlebarHost={usesNativeTitlebar ? null : groupToolbarHost}
+            dockToolbarHost={usesNativeTitlebar ? null : groupDockToolbarHost}
+            inspectorOpen={groupInspectorOpen}
+            inspectorWidth={groupInspectorWidth}
+            onToggleInspector={onToggleGroupInspector}
+            onInspectorWidthChange={onGroupInspectorWidthChange}
+            onCloseInspector={onCloseGroupInspector}
           />
         </Suspense>
       </div>

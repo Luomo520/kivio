@@ -365,8 +365,6 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
   const hostLabelDirty = hostLabelDraft !== null && hostLabelDraft.trim() !== savedHostLabel.trim()
   const hasCustomHostLabel = Boolean(hostSnap?.config.customLabel)
   const remoteEntries = runtime.entries.filter((e) => e.target.kind !== 'PrimaryLocal')
-  const canPairDirect =
-    isDesktop || (window.isSecureContext !== false && Boolean(globalThis.crypto?.subtle))
 
   async function refreshAllDevices() {
     await registry.refreshCloudEnvironments()
@@ -406,8 +404,8 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
   const webSessionDescription = webSession
     ? envCapabilities.sessionTier === 'session_basic'
       ? (zh
-          ? `${webSession.label} · 局域网 Cookie 基础会话（宿主机开发与高级配置需改用 HTTPS/DPoP 或 Kivio Link 全权配对）`
-          : `${webSession.label} · LAN Cookie basic session (privileged host development and configuration require HTTPS/DPoP or Kivio Link full-device pairing)`)
+          ? `${webSession.label} · 局域网 Cookie 基础会话（宿主机开发与高级配置需改用 DPoP 或 Kivio Link 全权配对）`
+          : `${webSession.label} · LAN Cookie basic session (privileged host development and configuration require DPoP or Kivio Link full-device pairing)`)
       : envCapabilities.sessionTier === 'owner_full_device'
         ? (zh ? `${webSession.label} · 全权设备会话 · DPoP` : `${webSession.label} · Full-device session · DPoP`)
         : envCapabilities.sessionTier === 'scoped'
@@ -815,33 +813,29 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
       <SettingsGroup
         title={zh ? '我的设备' : 'My devices'}
         actions={
-          (canPairDirect || isDesktop) ? (
-            <div className="flex flex-wrap items-center gap-2">
-              {canPairDirect && (
-                <Button
-                  size="sm"
-                  aria-expanded={addMode === 'direct'}
-                  onClick={() => setAddMode(addMode === 'direct' ? 'none' : 'direct')}
-                >
-                  {addMode === 'direct' ? <X size={13} aria-hidden="true" /> : <Plus size={13} aria-hidden="true" />}
-                  {zh ? '添加设备' : 'Add device'}
-                </Button>
-              )}
-              {isDesktop && (
-                <Button
-                  size="sm"
-                  aria-expanded={addMode === 'ssh'}
-                  onClick={() => setAddMode(addMode === 'ssh' ? 'none' : 'ssh')}
-                >
-                  {addMode === 'ssh' ? <X size={13} aria-hidden="true" /> : <Terminal size={13} aria-hidden="true" />}
-                  SSH
-                </Button>
-              )}
-            </div>
-          ) : undefined
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              aria-expanded={addMode === 'direct'}
+              onClick={() => setAddMode(addMode === 'direct' ? 'none' : 'direct')}
+            >
+              {addMode === 'direct' ? <X size={13} aria-hidden="true" /> : <Plus size={13} aria-hidden="true" />}
+              {zh ? '添加设备' : 'Add device'}
+            </Button>
+            {isDesktop && (
+              <Button
+                size="sm"
+                aria-expanded={addMode === 'ssh'}
+                onClick={() => setAddMode(addMode === 'ssh' ? 'none' : 'ssh')}
+              >
+                {addMode === 'ssh' ? <X size={13} aria-hidden="true" /> : <Terminal size={13} aria-hidden="true" />}
+                SSH
+              </Button>
+            )}
+          </div>
         }
       >
-        {canPairDirect && addMode === 'direct' && (
+        {addMode === 'direct' && (
           <div className="my-3 space-y-3 rounded-lg bg-[var(--theme-surface-soft)] p-3">
             {isDesktop && (
               <div className="space-y-2 border-b border-[var(--theme-surface-border)] pb-3">

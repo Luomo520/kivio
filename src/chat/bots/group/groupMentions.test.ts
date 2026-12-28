@@ -5,8 +5,10 @@ import {
   computeGroupDraftAudience,
   detectActiveMentionQuery,
   formatGroupAudienceLabel,
+  isBareMentionOnlyDraft,
   parseGroupCompactCommand,
   parseGroupMentions,
+  parseGroupThreadCommand,
   prefixDraftWithMention,
   suggestGroupName,
   type GroupMemberOption,
@@ -114,10 +116,36 @@ describe('groupMentions', () => {
   it('suggests concise group names from selected bots', () => {
     expect(suggestGroupName([{ name: '墨墨' }, { name: '方团' }], true)).toBe('墨墨 · 方团')
     expect(
+      suggestGroupName([{ name: '产品增长与竞品雷达专家' }, { name: '代码审查守护专家' }], true),
+    ).toBe('产品增长与竞… · 代码审查守护…')
+    expect(
       suggestGroupName(
-        [{ name: '墨墨' }, { name: '方团' }, { name: '豆团' }, { name: '晴团' }],
+        [{ name: '产品增长' }, { name: '方团' }, { name: '豆团' }],
         true,
       ),
-    ).toBe('墨墨、方团 等 4 位')
+    ).toBe('产品增长 等3人群')
+    expect(
+      suggestGroupName(
+        [{ name: 'Growth' }, { name: 'Reviewer' }, { name: 'Ops' }],
+        false,
+      ),
+    ).toBe('Growth + 2 bots')
+  })
+
+  it('blocks accidental bare @mention drafts while allowing /compact, /thread, and normal messages', () => {
+    expect(isBareMentionOnlyDraft('@墨墨', MEMBERS)).toBe(true)
+    expect(isBareMentionOnlyDraft('@墨墨 @Reviewer ，', MEMBERS)).toBe(true)
+    expect(isBareMentionOnlyDraft('@全体成员', MEMBERS)).toBe(true)
+    expect(isBareMentionOnlyDraft('@墨墨 帮我看下这个 PR', MEMBERS)).toBe(false)
+    expect(isBareMentionOnlyDraft('@墨墨 /compact', MEMBERS)).toBe(false)
+    expect(isBareMentionOnlyDraft('/thread 性能压测', MEMBERS)).toBe(false)
+    expect(parseGroupThreadCommand('/thread 性能压测')).toEqual({
+      isThread: true,
+      title: '性能压测',
+    })
+    expect(parseGroupThreadCommand('/thread')).toEqual({
+      isThread: true,
+      title: null,
+    })
   })
 })

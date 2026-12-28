@@ -3268,6 +3268,7 @@ function MessageBubbleComponent({
         {showAnswer && hasAnswerContent && (
           <AssistantMessageMeta
             readOnly={readOnly}
+            conversationId={conversationId}
             content={bodyText}
             reasoning={message.reasoning}
             timestamp={message.timestamp}

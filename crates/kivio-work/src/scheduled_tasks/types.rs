@@ -134,6 +134,44 @@ pub enum TaskTarget {
     /// Bind an existing conversation; it keeps its own runtime/model.
     #[serde(rename_all = "camelCase")]
     Conversation { conversation_id: String },
+    /// Bind a Bot Group Room (and optional sub-thread). Stored as `group:{groupId}` or `group:{groupId}:{threadId}`.
+    #[serde(rename_all = "camelCase")]
+    GroupRoom {
+        group_id: String,
+        #[serde(default)]
+        thread_id: Option<String>,
+    },
+}
+
+pub const SCHEDULED_GROUP_TARGET_PREFIX: &str = "group:";
+
+pub fn format_group_room_target(group_id: &str, thread_id: Option<&str>) -> String {
+    let gid = group_id.trim();
+    match thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tid) => format!("{SCHEDULED_GROUP_TARGET_PREFIX}{gid}:{tid}"),
+        None => format!("{SCHEDULED_GROUP_TARGET_PREFIX}{gid}"),
+    }
+}
+
+pub fn parse_group_room_target(conversation_id: &str) -> Option<(&str, Option<&str>)> {
+    let rest = conversation_id
+        .trim()
+        .strip_prefix(SCHEDULED_GROUP_TARGET_PREFIX)?;
+    if rest.is_empty() {
+        return None;
+    }
+    match rest.split_once(':') {
+        Some((gid, tid)) => {
+            let gid = gid.trim();
+            let tid = tid.trim();
+            if gid.is_empty() {
+                None
+            } else {
+                Some((gid, (!tid.is_empty()).then_some(tid)))
+            }
+        }
+        None => Some((rest, None)),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

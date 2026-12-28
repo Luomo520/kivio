@@ -297,7 +297,7 @@ pub struct MountedBotKnowledgeBase {
 #[serde(rename_all = "camelCase")]
 pub struct BotCreateInput {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, alias = "role")]
     pub purpose: Option<String>,
     #[serde(default)]
     pub avatar: Option<BotAvatar>,

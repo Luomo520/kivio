@@ -28,6 +28,7 @@ export type ScheduledTaskTarget =
   // Input only: the conversation is created and bound when the task is saved.
   | { kind: 'newConversation'; agentRuntime?: AgentRuntimeConfig | null; providerId?: string | null; model?: string | null; connectionId?: string | null; projectId?: string | null; thinkingLevel?: 'off' | 'low' | 'medium' | 'high' | null }
   | { kind: 'conversation'; conversationId: string }
+  | { kind: 'groupRoom'; groupId: string; threadId?: string | null }
 
 export interface ScheduledTaskPrecheck {
   command: string

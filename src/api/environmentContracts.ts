@@ -1928,8 +1928,8 @@ export function formatRemotePolicyError(
         : '此宿主机管理操作仅限在宿主机本机管理端或 CLI 中执行。'
     case 'requires_full_device':
       return en
-        ? 'The current restricted or LAN Cookie session cannot perform privileged host development or configuration actions. Pair this device with full access over HTTPS / Tailscale HTTPS (ES256 DPoP) or Kivio Link and try again.'
-        : '当前为受限或局域网 Cookie 会话，无法执行此宿主机开发或配置操作。请改用 HTTPS / Tailscale HTTPS（ES256 DPoP 配对）或 Kivio Link 完成全权设备配对后再试。'
+        ? 'The current restricted or LAN Cookie session cannot perform privileged host development or configuration actions. Pair this device with ES256 DPoP or Kivio Link and try again.'
+        : '当前为受限或局域网 Cookie 会话，无法执行此宿主机开发或配置操作。请改用 ES256 DPoP 配对或 Kivio Link 完成全权设备配对后再试。'
     case 'policy_denied': {
       const reason = info.rawMessage?.trim()
       const hasSpecificReason =

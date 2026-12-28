@@ -174,7 +174,11 @@ jobs:
           ref: ${{ inputs.sha || github.sha }}
       - uses: taiki-e/install-action@cargo-audit
       - run: |
-          cargo-audit audit --file src-tauri/Cargo.lock
+          # RUSTSEC-2026-0724 (zbus 5.13.2, Linux D-Bus only): pulled in transitively by
+          # tauri-plugin-single-instance 2.5.5 (latest Tauri v2) and xcap (Windows-only here).
+          # Kivio Desktop targets macOS/Windows only, and Linux standalone host builds without desktop deps.
+          # Remove this ignore once tauri-plugin-single-instance and xcap upgrade to zbus >= 6.9.0.
+          cargo-audit audit --file src-tauri/Cargo.lock --ignore RUSTSEC-2026-0724
           cargo-audit audit --file crates/kivio-link-proto/Cargo.lock
           cargo-audit audit --file crates/kivio-link-server/Cargo.lock
 

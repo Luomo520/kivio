@@ -84,6 +84,25 @@ export function resolveEffectiveBotRuntime(
   return raw
 }
 
+export function formatBotRuntimeBadge(
+  bot: BotSummary | undefined,
+  defaultAgentRuntime: AgentRuntimeConfig,
+  zh: boolean,
+): string {
+  if (!bot) return zh ? '内置' : 'Built-in'
+  const rt = resolveEffectiveBotRuntime(bot, defaultAgentRuntime)
+  if (rt.kind === 'external' && rt.externalAgentId) {
+    const agent = rt.externalAgentId
+    return agent.charAt(0).toUpperCase() + agent.slice(1)
+  }
+  if (!bot.runtime.followDefault && bot.runtime.model) {
+    const model = bot.runtime.model
+    const slash = model.lastIndexOf('/')
+    return slash >= 0 ? model.slice(slash + 1) : model
+  }
+  return zh ? '内置模型' : 'Built-in'
+}
+
 /**
  * 从席位会话消息列表中按 `operationId`（对应 user message id `bgt_op_*`）提取已完结回合的
  * 思考链、持久工具调用记录与交付物（供 `BotGroupRoomView` 展示工具摘要与 `html_render`）。

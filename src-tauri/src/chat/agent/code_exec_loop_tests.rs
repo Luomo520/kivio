@@ -722,3 +722,161 @@ return "done";
         "cancelled code_exec must preserve <sub_calls_ledger> (preview={preview_or_api:?})"
     );
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires configured provider; exercises live code_exec orchestration across real files and 10-page deferred MCP"]
+fn live_code_exec_proactively_batches_paginated_mcp_and_files() {
+    crate::host_wiring::install_all_hosts();
+    let path = std::env::var("KIVIO_TOOL_LIVE_SETTINGS").expect("set KIVIO_TOOL_LIVE_SETTINGS");
+    let value: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let settings: Settings =
+        serde_json::from_value(value.get("settings").unwrap_or(&value).clone()).unwrap();
+    let chat = &settings.default_models.chat;
+    let provider_id =
+        std::env::var("KIVIO_TOOL_LIVE_PROVIDER").unwrap_or_else(|_| chat.provider_id.clone());
+    let provider = settings
+        .get_provider(&provider_id)
+        .expect("configured provider")
+        .clone();
+    let model = std::env::var("KIVIO_TOOL_LIVE_MODEL").unwrap_or_else(|_| chat.model.clone());
+    assert!(provider.authentication_ready());
+
+    let dir = tempfile::tempdir().unwrap();
+    let workdir = dir.path().join("workspace");
+    std::fs::create_dir_all(workdir.join("src")).unwrap();
+    for (idx, lines) in [(1, 10), (2, 45), (3, 18), (4, 80), (5, 25), (6, 60)] {
+        let mut body = format!("// module {idx}\n");
+        for fn_i in 0..idx {
+            body.push_str(&format!(
+                "export function fn_{idx}_{fn_i}() {{ return {fn_i}; }}\n"
+            ));
+        }
+        for pad in 0..lines {
+            body.push_str(&format!("const pad_{pad} = {pad};\n"));
+        }
+        std::fs::write(workdir.join("src").join(format!("mod_{idx}.ts")), body).unwrap();
+    }
+
+    let app = crate::host::AppHandle::new(dir.path().to_path_buf());
+    app.manage(test_app_state());
+    let state = app.state::<AppState>();
+    crate::state::update_settings_in_memory(&state, |s| {
+        s.chat_tools.native_tools.working_directory = workdir.to_string_lossy().into_owned();
+        Ok(())
+    })
+    .unwrap();
+    let raw_mcp_bytes = Arc::new(AtomicUsize::new(0));
+    let workspace = NativeToolWorkspace::project(
+        "proj_live_ce".into(),
+        "Live Code Exec".into(),
+        Some(workdir.to_string_lossy().into_owned()),
+    );
+    let dispatcher = Arc::new(RealFsAndHeavyMcpDispatcher::new(
+        app.clone(),
+        workspace,
+        Arc::clone(&raw_mcp_bytes),
+    ));
+
+    let mut tools = build_heavy_35_mcp_toolset();
+    tools.push(crate::mcp::types::native_run_command_tool());
+    // Attach MCP output_schema on `list_tickets` to mirror MCP 2025-11-25 servers.
+    if let Some(lt) = tools.iter_mut().find(|t| t.name == "list_tickets") {
+        lt.output_schema = Some(json!({
+            "type": "object",
+            "properties": {
+                "page": { "type": "integer" },
+                "hasMore": { "type": "boolean" },
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "priority": { "type": "string" },
+                            "status": { "type": "string" }
+                        }
+                    }
+                }
+            },
+            "required": ["page", "hasMore", "items"]
+        }));
+    }
+    crate::chat::code_exec::maybe_mount_tool(&mut tools, true, false, false, false);
+    crate::chat::tool_on_demand::configure_tools(&mut tools, true);
+
+    crate::host::async_runtime::block_on(async {
+        let mut config = test_run_config(&state, &provider.base_url);
+        config.tool_conversation_id = "auto_live_code_exec_e2e".into();
+        config.provider = provider;
+        config.model = model.clone();
+        config.tools = tools;
+        config.settings.chat_tools.approval_policy = "auto".into();
+        config.effective_chat_tools.approval_policy = "auto".into();
+        config.max_output_tokens = 2048;
+        let mut context = format!("Working directory: {}", workdir.display());
+        crate::chat::tool_on_demand::update_prompt(&mut context, &config.tools);
+        config.runtime_context = Some(context);
+        config.runtime_messages = vec![
+            json!({
+                "role": "system",
+                "content": "You are Kivio Agent. Use available tools efficiently to answer the user accurately."
+            }),
+            json!({
+                "role": "user",
+                "content": "Do two things concisely: (1) Scan all `.ts` files under `src/`, report the top 2 files by line count along with their `export function` counts; (2) Fetch ALL pages of Tracker tickets (until `hasMore` is false) and list every `P0` ticket ID."
+            }),
+        ];
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(120),
+            run_agent_loop(config, &Arc::new(TestHost::default()), &dispatcher),
+        )
+        .await
+        .expect("live code_exec check exceeded 120 seconds")
+        .expect("live code_exec run failed");
+
+        println!("LIVE_CE_MODEL {model}");
+        for record in &result.tool_records {
+            println!(
+                "LIVE_CE_TOOL source={} server={:?} name={} status={:?} dur={:?}ms args_len={}",
+                record.source,
+                record.server_id,
+                record.name,
+                record.status,
+                record.duration_ms,
+                record.arguments.len()
+            );
+            if record.name == "code_exec" {
+                println!("  CODE_EXEC_SC: {:?}", record.structured_content);
+                if record.status != ToolCallStatus::Success {
+                    println!("  CODE_EXEC_ERR: {:?}", record.error);
+                    println!("  CODE_EXEC_PREVIEW: {:?}", record.result_preview);
+                }
+            }
+        }
+        println!("LIVE_CE_FINAL {}", result.content);
+
+        assert!(
+            result
+                .tool_records
+                .iter()
+                .any(|r| r.name == "code_exec" && r.status == ToolCallStatus::Success),
+            "expected model to proactively use `code_exec` and succeed; records: {:?}",
+            result
+                .tool_records
+                .iter()
+                .map(|r| (&r.name, &r.status))
+                .collect::<Vec<_>>()
+        );
+        for expected in [
+            "mod_4.ts", "mod_6.ts", "KIV-100", "KIV-200", "KIV-300", "KIV-400", "KIV-500",
+        ] {
+            assert!(
+                result.content.contains(expected),
+                "final answer missing `{expected}`: {}",
+                result.content
+            );
+        }
+    });
+}

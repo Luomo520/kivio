@@ -169,13 +169,13 @@ describe('Kivio Link sign-in in the browser', () => {
     expect(getSharedEnvironmentRegistry().getSnapshot().cloudRelayUrl).toBe(relay)
   })
 
-  it('does not request credentials or start a cloud grant on insecure LAN pages', () => {
+  it('allows Kivio Link sign-in on plain HTTP LAN pages even when isSecureContext is false', async () => {
     vi.stubGlobal('isSecureContext', false)
-    showForm()
-    expect(screen.getByRole('alert').textContent).toContain('HTTPS')
-    expect(kivioLinkCloudApi.status).not.toHaveBeenCalled()
-    expect(kivioLinkCloudApi.startDeviceAuth).not.toHaveBeenCalled()
-    expect(screen.queryByLabelText('Password')).toBeNull()
+    const signedIn = showForm()
+    await waitFor(() => expect(kivioLinkCloudApi.status).toHaveBeenCalled())
+    fireEvent.click(button(/Continue with GitHub/))
+    await waitFor(() => expect(signedIn).toHaveBeenCalledOnce())
+    expect(kivioLinkCloudApi.startDeviceAuth).toHaveBeenCalledTimes(1)
   })
 
   it('survives transient network errors and HTTP 429 during device polling, and localizes password auth errors', async () => {

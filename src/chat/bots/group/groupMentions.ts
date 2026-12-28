@@ -492,15 +492,66 @@ export function prefixDraftWithMention(draft: string, botName: string): string {
   return trimmed ? `${token} ${trimmed}` : `${token} `
 }
 
+export function parseGroupThreadCommand(
+  text: string,
+): { isThread: boolean; title: string | null } {
+  const trimmed = text.trim()
+  if (!/^\/thread(?:\s|$)/i.test(trimmed)) {
+    return { isThread: false, title: null }
+  }
+  const rest = trimmed.slice('/thread'.length).trim()
+  return {
+    isThread: true,
+    title: rest.length > 0 ? rest : null,
+  }
+}
+
+/**
+ * Returns true when the draft only contains `@member` / `@everyone` mentions and punctuation/whitespace
+ * without any actual message body (and is not `/compact` or `/thread`), so the UI can prevent
+ * accidental bare `@Name` sends.
+ */
+export function isBareMentionOnlyDraft(
+  text: string,
+  members: readonly GroupMemberOption[],
+): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return false
+  if (parseGroupCompactCommand(trimmed, members).isCompact) return false
+  if (parseGroupThreadCommand(trimmed).isThread) return false
+  const spans = scanGroupMentions(trimmed, members).filter(
+    (s) => s.kind === 'member' || s.kind === 'everyone',
+  )
+  if (spans.length === 0) return false
+  let rest = ''
+  let cursor = 0
+  for (const s of spans) {
+    if (s.start > cursor) rest += trimmed.slice(cursor, s.start)
+    cursor = Math.max(cursor, s.end)
+  }
+  if (cursor < trimmed.length) rest += trimmed.slice(cursor)
+  return rest.replace(/[\s,;:!?，、：；！？]+/g, '').length === 0
+}
+
+function truncateSegment(str: string, maxChars: number): string {
+  const chars = [...str]
+  if (chars.length <= maxChars) return str
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join('')}…`
+}
+
 export function suggestGroupName(
   pickedBots: readonly Pick<BotSummary, 'name'>[],
   zh: boolean,
 ): string {
   const names = pickedBots.map((b) => b.name.trim()).filter(Boolean)
   if (names.length === 0) return ''
-  if (names.length <= 3) {
-    return names.join(zh ? ' · ' : ' & ')
+  if (names.length === 1) return truncateSegment(names[0], 18)
+  if (names.length === 2) {
+    const joined = names.join(zh ? ' · ' : ' & ')
+    if ([...joined].length <= (zh ? 16 : 24)) return joined
+    const eachMax = zh ? 7 : 10
+    return `${truncateSegment(names[0], eachMax)}${zh ? ' · ' : ' & '}${truncateSegment(names[1], eachMax)}`
   }
-  const head = names.slice(0, 2).join(zh ? '、' : ', ')
-  return zh ? `${head} 等 ${names.length} 位` : `${head} +${names.length - 2}`
+  const first = truncateSegment(names[0], zh ? 8 : 14)
+  return zh ? `${first} 等${names.length}人群` : `${first} + ${names.length - 1} bots`
 }

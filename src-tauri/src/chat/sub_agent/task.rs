@@ -847,7 +847,10 @@ pub fn dispatch<'a>(ctx: SubAgentCallCtx<'a>) -> NativeToolFuture<'a> {
                 .create(ctx.app, child)
                 .await
             {
-                Ok(child) => child,
+                Ok(child) => {
+                    crate::bots::groups::on_subagent_spawned(ctx.app, root, &child.id);
+                    child
+                }
                 Err(err) => return Ok(soft_error(crate::chat::repository::repository_error(err))),
             }
         };

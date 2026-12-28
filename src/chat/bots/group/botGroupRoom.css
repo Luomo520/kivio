@@ -85,46 +85,11 @@
   cursor: not-allowed;
 }
 
-/* ---------- 2. Minimal Single-Line Chat Header & Topic Pills ---------- */
+/* ---------- 2. Drag-and-Drop Visual Cue ---------- */
 
-.kv-bot-group-header {
-  position: relative;
-  z-index: 10;
-  transition: border-color var(--kv-dur-fast) var(--kv-ease-out);
-  border-bottom: 1px solid transparent;
-}
-
-.kv-bot-group-header.is-scrolled,
-.kv-bot-group-header.has-threads {
-  border-bottom-color: color-mix(in srgb, var(--divider) 65%, transparent);
-}
-
-.kv-bot-group-thread-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 25px;
-  padding: 0 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-muted);
-  background: transparent;
-  white-space: nowrap;
-  transition:
-    color var(--kv-dur-fast) var(--kv-ease-out),
-    background-color var(--kv-dur-fast) var(--kv-ease-out);
-}
-
-.kv-bot-group-thread-pill:hover {
-  color: var(--text);
-  background: color-mix(in srgb, var(--text) 5.5%, transparent);
-}
-
-.kv-bot-group-thread-pill.is-active {
-  color: var(--text);
-  font-weight: 600;
-  background: color-mix(in srgb, var(--text) 8%, transparent);
+.kv-group-drop-active {
+  outline: 2px dashed color-mix(in srgb, var(--accent, #1d6bf0) 55%, transparent);
+  outline-offset: -8px;
 }
 
 /* ---------- 3. Conversational Chat Stream (No Boxed Turn Cards!) ---------- */
@@ -137,6 +102,28 @@
   color: var(--text);
   font-size: 14px;
   line-height: 1.62;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.kv-group-fork-card {
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--divider) 85%, transparent);
+  border-left: 2.5px solid color-mix(in srgb, var(--accent, #1d6bf0) 48%, transparent);
+  background: color-mix(in srgb, var(--text) 2.5%, var(--theme-surface));
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.58;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.kv-group-trigger-card {
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--divider) 85%, transparent);
+  background: color-mix(in srgb, var(--text) 2.5%, var(--theme-surface));
   white-space: pre-wrap;
   word-break: break-word;
 }

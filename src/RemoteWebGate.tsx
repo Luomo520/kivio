@@ -7,7 +7,6 @@ import {
   checkRemoteSession,
   formatRemotePolicyError,
   installRemoteTauriBridge,
-  loginRemote,
   logoutRemote,
   RemoteHttpError,
   type RemoteConnectionStatus,
@@ -22,7 +21,6 @@ import {
   consumeWindowPairingFragment,
   createRegistrySessionSource,
   getSharedEnvironmentRegistry,
-  isPrivateNetworkHost,
   isConnectionAttemptError,
   openEnvironmentRoute,
   presentConnectionDiagnosis,
@@ -36,9 +34,6 @@ const labels = {
   zh: {
     heading: '远程访问',
     description: '在目标设备的「远程访问」中生成配对码，或使用访问口令。',
-    lanCode: '一次性配对码',
-    lanInfo: '当前局域网连接未加密。请仅在可信网络使用本机的一次性配对码。跨设备连接和云登录需要 HTTPS。',
-    secureRequired: '请通过 HTTPS 打开 Kivio，或在目标设备的局域网页面使用一次性配对码。',
     invalidTarget: '请填写有效的宿主机 HTTP 或 HTTPS 地址。',
     modeDirect: '口令 / 配对码直连',
     modeCloud: 'Kivio Link 账号',
@@ -69,9 +64,6 @@ const labels = {
   en: {
     heading: 'Remote access',
     description: 'Enter a host token or generate a pairing code in Remote Access on the other device.',
-    lanCode: 'One-time pairing code',
-    lanInfo: 'This LAN connection is unencrypted. Use a one-time code for this host only on a trusted network. Other hosts and cloud sign-in require HTTPS.',
-    secureRequired: 'Open Kivio over HTTPS or use a one-time code on the target host’s LAN page.',
     invalidTarget: 'Enter a valid HTTP or HTTPS host address.',
     modeDirect: 'Direct token / code',
     modeCloud: 'Kivio Link account',
@@ -143,16 +135,13 @@ export function RemoteWebGate({
   const routeOwner = useEditorOwner(registry)
   const runtimeSnap = useEnvironmentRuntimeSnapshot(registry)
 
-  // Choose the protocol before sending the first request. A failed DPoP exchange
-  // must never fall through to cookie authentication.
-  const insecure = window.isSecureContext === false
   const [pairedFragment] = useState(() => consumeWindowPairingFragment())
   const [stage, setStage] = useState<Stage>('verify')
   const [authTab, setAuthTab] = useState<'direct' | 'cloud'>('direct')
   const [status, setStatus] = useState<RemoteConnectionStatus>('connecting')
   const [credential, setCredential] = useState('')
   const [hostUrl, setHostUrl] = useState(() =>
-    !insecure && pairedFragment?.hostUrl && pairedFragment.hostUrl !== window.location.origin
+    pairedFragment?.hostUrl && pairedFragment.hostUrl !== window.location.origin
       ? pairedFragment.hostUrl
       : '',
   )
@@ -176,24 +165,12 @@ export function RemoteWebGate({
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
       throw new PairingInputError(t.invalidTarget)
     }
-    if (insecure) {
-      // The existing cookie endpoint accepts master tokens too. Keep them off plain HTTP.
-      if (url.protocol !== 'http:' || url.origin !== location.origin || url.pathname !== '/'
-          || !isPrivateNetworkHost(url.hostname) || !/^[A-Za-z0-9_-]{16}$/.test(code)) {
-        throw new PairingInputError(t.secureRequired)
-      }
-      await loginRemote(code, deviceLabel, signal)
-      if (!await checkRemoteSession(signal)) throw new PairingInputError(t.denied)
-      clearRemoteRoute()
-      return false
-    }
-    if (!window.crypto?.subtle) throw new PairingInputError(t.secureRequired)
     const entry = await registry.pairDirectEnvironment({
       httpBaseUrl: url.href, pairingCode: code, clientLabel: deviceLabel,
     })
     if (!signal?.aborted) openEnvironmentRoute(registry, entry.target.environmentId, '#chat')
     return true
-  }, [insecure, registry, t])
+  }, [registry, t])
 
   useEffect(() => {
     const lifetime = new AbortController()
@@ -201,7 +178,7 @@ export function RemoteWebGate({
     const signal = lifetime.signal
     void (async () => {
       try {
-        if (!insecure) await registry.start()
+        await registry.start()
         if (signal.aborted) return
 
         if (pairedFragment?.secret) {
@@ -213,7 +190,7 @@ export function RemoteWebGate({
           return
         }
 
-        if (!insecure && registry.getSnapshot().entries.length > 0) {
+        if (registry.getSnapshot().entries.length > 0) {
           setUseRegistryTransport(true)
           setStage('loading')
           return
@@ -223,7 +200,7 @@ export function RemoteWebGate({
         if (signal.aborted) return
         setUseRegistryTransport(false)
         if (valid) setStage('loading')
-        else if (!insecure && registry.getSnapshot().cloudUser) setStage('pick-env')
+        else if (registry.getSnapshot().cloudUser) setStage('pick-env')
         else setStage('sign-in')
       } catch (cause) {
         if (!signal.aborted) {
@@ -233,7 +210,7 @@ export function RemoteWebGate({
       }
     })()
     return () => lifetime.abort()
-  }, [insecure, pair, pairedFragment, registry, t])
+  }, [pair, pairedFragment, registry, t])
 
   const authenticated = stage === 'loading' || stage === 'ready' || stage === 'failed'
   useEnvironmentNavigation(registry, authenticated && useRegistryTransport)
@@ -420,7 +397,7 @@ export function RemoteWebGate({
                     }}
                   >
                     <KeyRound size={13} aria-hidden="true" />
-                    {insecure ? t.lanCode : t.modeDirect}
+                    {t.modeDirect}
                   </Button>
                   <Button
                     size="sm"
@@ -439,28 +416,28 @@ export function RemoteWebGate({
 
                 {authTab === 'direct' ? (
                   <form onSubmit={signInDirect}>
-                    <p>{insecure ? t.lanInfo : t.description}</p>
+                    <p>{t.description}</p>
                     <label>
-                      {insecure ? t.lanCode : t.credential}
+                      {t.credential}
                       <Input
                         type="password"
-                        autoComplete={insecure ? 'one-time-code' : 'current-password'}
+                        autoComplete="current-password"
                         required
                         value={credential}
                         onChange={setCredential}
                         disabled={busy}
                       />
                     </label>
-                    {!insecure && <label>
+                    <label>
                       {t.hostUrl}
                       <Input
                         autoComplete="url"
-                        placeholder="https://..."
+                        placeholder="http://... / https://..."
                         value={hostUrl}
                         onChange={setHostUrl}
                         disabled={busy}
                       />
-                    </label>}
+                    </label>
                     <label>
                       {t.device}
                       <Input

@@ -1,6 +1,8 @@
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
+  Archive,
+  ArchiveRestore,
   Bot,
   Brain,
   ChevronDown,
@@ -358,19 +360,23 @@ function BotNewMenu({
 function BotGroupContextMenu({
   anchor,
   lang,
+  archived = false,
   onOpenRoom,
   onNewThread,
   onManage,
   onRename,
+  onToggleArchive,
   onDelete,
   onClose: onCloseProp,
 }: {
   anchor: ConversationMenuAnchor
   lang: Lang
+  archived?: boolean
   onOpenRoom: () => void
   onNewThread: () => void
   onManage: () => void
   onRename: () => void
+  onToggleArchive: () => void
   onDelete: () => void
   onClose: () => void
 }) {
@@ -452,6 +458,18 @@ function BotGroupContextMenu({
       >
         <Pencil strokeWidth={1.75} />
         {zh ? '重命名' : 'Rename'}
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="kv-menu-item"
+        onClick={() => {
+          onToggleArchive()
+          onClose()
+        }}
+      >
+        {archived ? <ArchiveRestore strokeWidth={1.75} /> : <Archive strokeWidth={1.75} />}
+        {archived ? (zh ? '恢复群聊' : 'Restore Group') : (zh ? '归档群聊' : 'Archive Group')}
       </button>
       <div className="my-1 border-t border-[var(--theme-surface-border)]" />
       <button
@@ -535,6 +553,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   const [expandedBotIds, setExpandedBotIds] = useSidebarDisclosure('botTopics')
   const [showAllTopicBotIds, setShowAllTopicBotIds] = useSidebarDisclosure('allBotTopics')
   const [expandedGroupIds, setExpandedGroupIds] = useState<Set<string>>(() => new Set())
+  const [archivedGroupsExpanded, setArchivedGroupsExpanded] = useState(false)
   const [newBotOpen, setNewBotOpen] = useState(false)
   const [newMenuAnchor, setNewMenuAnchor] = useState<ConversationMenuAnchor | null>(null)
   const newMenuBtnRef = useRef<HTMLButtonElement>(null)
@@ -560,7 +579,9 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
 
   const botIds = useMemo(() => bots.map((b) => b.id), [bots])
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots])
-  const groupIds = useMemo(() => groupRooms.map((g) => g.id), [groupRooms])
+  const activeGroupRooms = useMemo(() => groupRooms.filter((g) => !g.archived), [groupRooms])
+  const archivedGroupRooms = useMemo(() => groupRooms.filter((g) => Boolean(g.archived)), [groupRooms])
+  const groupIds = useMemo(() => activeGroupRooms.map((g) => g.id), [activeGroupRooms])
 
   useEffect(() => {
     const syncGroupRoute = () => setActiveGroupRoute(getRouteBotGroup())
@@ -893,6 +914,15 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     }
   }
 
+  const toggleArchiveGroupFromSidebar = async (group: BotGroupRoom) => {
+    try {
+      await api.botGroupRoomArchive(group.id, !group.archived)
+      await refreshBotsSnapshot()
+    } catch (err) {
+      notifyError(botErrorMessage(err))
+    }
+  }
+
   const deleteGroupFromSidebar = async (group: BotGroupRoom) => {
     try {
       if (!(await confirmAndDeleteBotGroup(group, zh))) return
@@ -938,7 +968,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     (!row.bot.paused && row.bot.needsYouCount > 0 ? 100 : 0)
     + (isRunning(row) ? 40 : 0)
     + (!row.bot.paused && row.bot.workingCount > 0 ? 10 : 0)
-  const showCollapsedDock = sectionCollapsed && rows.length > 0
+  const showCollapsedDock = sectionCollapsed && (rows.length > 0 || activeGroupRooms.length > 0)
 
   useLayoutEffect(() => {
     if (!showCollapsedDock) return
@@ -960,9 +990,12 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     : []
   // 26px avatar slot + 2px gap = 28px per slot; overflow count replaces the expand icon so Bots get maximum width.
   const dockSlotCapacity = dockWidth > 0 ? Math.max(2, Math.floor((dockWidth + 2) / 28)) : 6
-  const collapsedPreviewBots = sortedCollapsedRows.slice(0, dockSlotCapacity)
+  const collapsedGroupItems = showCollapsedDock ? activeGroupRooms.slice(0, Math.min(activeGroupRooms.length, Math.max(1, dockSlotCapacity - 1))) : []
+  const botSlotCapacity = Math.max(0, dockSlotCapacity - collapsedGroupItems.length)
+  const collapsedPreviewBots = sortedCollapsedRows.slice(0, botSlotCapacity)
   const overflowCollapsedRows = sortedCollapsedRows.slice(collapsedPreviewBots.length)
-  const overflowCount = overflowCollapsedRows.length
+  const overflowGroupCount = Math.max(0, activeGroupRooms.length - collapsedGroupItems.length)
+  const overflowCount = overflowCollapsedRows.length + overflowGroupCount
   const overflowNeedsYou = overflowCollapsedRows.reduce(
     (sum, { bot }) => sum + (bot.paused ? 0 : bot.needsYouCount),
     0,
@@ -987,6 +1020,39 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
               ref={dockRef}
               className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-clip py-0.5"
             >
+              {collapsedGroupItems.map((group) => {
+                const members = group.members
+                  .map((m) => botById.get(m.botId))
+                  .filter((b): b is BotSummary => Boolean(b))
+                const seatIds = [
+                  ...group.members.map((m) => m.conversationId),
+                  ...group.threads.flatMap((t) => t.members.map((m) => m.conversationId)),
+                ]
+                const running = seatIds.some((cid) => generatingConversationIds.has(cid))
+                const waiting = seatIds.some((cid) => Boolean(waitingConversations?.get(cid)))
+                const unread =
+                  activeGroupRoute?.groupId !== group.id
+                  && (group.latestSequence ?? 0) > (group.lastReadSequence ?? 0)
+                return (
+                  <button
+                    key={group.id}
+                    type="button"
+                    title={`${group.name} (${group.members.length})`}
+                    aria-label={group.name}
+                    onClick={() => setHash(botGroupHash(group.id, null))}
+                    className="kv-bot-dock-avatar"
+                  >
+                    <BotGroupAvatar members={members} size={22} />
+                    {waiting ? (
+                      <span className="kv-bot-wait-dot" aria-hidden="true" />
+                    ) : running ? (
+                      <span className="kv-bot-run-dot" aria-hidden="true" />
+                    ) : unread ? (
+                      <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-accent" aria-hidden="true" />
+                    ) : null}
+                  </button>
+                )
+              })}
               {collapsedPreviewBots.map((row) => {
                 const { bot } = row
                 const running = isRunning(row)
@@ -1098,7 +1164,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                   document.body,
                 )}
 
-              {groupRooms.map((group) => {
+              {activeGroupRooms.map((group) => {
                 const groupMemberBots = group.members
                   .map((m) => botById.get(m.botId))
                   .filter((b): b is BotSummary => Boolean(b))
@@ -1112,6 +1178,15 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                   activeGroupRoute?.groupId === group.id && !activeGroupRoute.threadId
                 const isGroupThreadActive =
                   activeGroupRoute?.groupId === group.id && Boolean(activeGroupRoute.threadId)
+                const isGroupUnread =
+                  !isMainGroupActive
+                  && !isGroupThreadActive
+                  && (group.latestSequence ?? 0) > (group.lastReadSequence ?? 0)
+                const latestPreview = group.latest?.text?.trim()
+                  ? (group.latest.authorName && !group.latest.text.trim().startsWith(group.latest.authorName)
+                      ? `${group.latest.authorName}: ${group.latest.text.trim()}`
+                      : group.latest.text.trim())
+                  : null
                 const expandedThreads = expandedGroupIds.has(group.id)
                 const isDraggingGroup = groupDrag.draggingId === group.id
                 const isRenamingGroup = renamingGroupId === group.id
@@ -1170,8 +1245,9 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                               setGroupRenameDraft(group.name)
                             }}
                             title={[
-                              `${group.name} (${group.members.length})`,
+                              `${group.name} (${group.members.length + (group.remoteMembers?.length ?? 0)})`,
                               groupMemberBots.map((b) => `@${b.name}`).join(' · '),
+                              latestPreview,
                             ]
                               .filter(Boolean)
                               .join('\n')}
@@ -1192,9 +1268,17 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                           </button>
 
                           <div className="kv-bot-row-trailing">
-                            <span className="kv-bot-row-meta pointer-events-none">
+                            <span className="kv-bot-row-meta pointer-events-none flex items-center gap-1">
+                              {isGroupUnread && (
+                                <span
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent"
+                                  aria-label={zh ? '群聊有未读消息' : 'Unread group messages'}
+                                />
+                              )}
                               <span className="kv-bot-count-pill">
-                                {zh ? `${group.members.length}人` : group.members.length}
+                                {zh
+                                  ? `${group.members.length + (group.remoteMembers?.length ?? 0)}人`
+                                  : group.members.length + (group.remoteMembers?.length ?? 0)}
                               </span>
                             </span>
                             <div className="kv-bot-row-actions">
@@ -1300,7 +1384,74 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                 )
               })}
 
-              {rows.length === 0 && groupRooms.length === 0 ? (
+              {archivedGroupRooms.length > 0 && (
+                <div className="pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setArchivedGroupsExpanded((v) => !v)}
+                    aria-expanded={archivedGroupsExpanded}
+                    className="kv-bot-ghost-hover flex w-full items-center gap-1.5 rounded-md px-2.5 py-1 text-left text-[11.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
+                  >
+                    <ChevronRight
+                      size={11.5}
+                      className={`transition-transform duration-[var(--kv-dur-fast)] ${
+                        archivedGroupsExpanded ? 'rotate-90' : ''
+                      }`}
+                    />
+                    <Archive size={11.5} />
+                    <span>
+                      {zh
+                        ? `已归档群聊 (${archivedGroupRooms.length})`
+                        : `Archived Groups (${archivedGroupRooms.length})`}
+                    </span>
+                  </button>
+                  {archivedGroupsExpanded && (
+                    <div className="mt-0.5 space-y-0.5 pl-2">
+                      {archivedGroupRooms.map((group) => {
+                        const members = group.members
+                          .map((m) => botById.get(m.botId))
+                          .filter((b): b is BotSummary => Boolean(b))
+                        const isActive = activeGroupRoute?.groupId === group.id
+                        return (
+                          <div
+                            key={group.id}
+                            onContextMenu={(e) => {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              setGroupMenuState({
+                                groupId: group.id,
+                                anchor: { left: e.clientX, top: e.clientY },
+                              })
+                            }}
+                            className={`kv-sidebar-group-row flex h-8 items-center gap-2 rounded-lg pl-2 pr-1 text-[12.5px] opacity-80 hover:opacity-100 ${
+                              isActive ? 'is-active' : ''
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setHash(botGroupHash(group.id, null))}
+                              className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                            >
+                              <BotGroupAvatar members={members} size={18} />
+                              <span className="min-w-0 flex-1 truncate">{group.name}</span>
+                            </button>
+                            <IconButton
+                              size="xs"
+                              variant="ghost"
+                              label={zh ? `恢复群聊 ${group.name}` : `Restore ${group.name}`}
+                              onClick={() => void toggleArchiveGroupFromSidebar(group)}
+                            >
+                              <ArchiveRestore size={12.5} />
+                            </IconButton>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {rows.length === 0 && activeGroupRooms.length === 0 && archivedGroupRooms.length === 0 ? (
                 <button
                   type="button"
                   onClick={() => setNewBotOpen(true)}
@@ -1687,6 +1838,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
         <BotGroupContextMenu
           anchor={groupMenuState.anchor}
           lang={lang}
+          archived={Boolean(menuGroup.archived)}
           onOpenRoom={() => setHash(botGroupHash(menuGroup.id, null))}
           onNewThread={() => void createGroupThreadFromSidebar(menuGroup)}
           onManage={() => setGroupModal({ open: true, room: menuGroup })}
@@ -1694,6 +1846,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
             setRenamingGroupId(menuGroup.id)
             setGroupRenameDraft(menuGroup.name)
           }}
+          onToggleArchive={() => void toggleArchiveGroupFromSidebar(menuGroup)}
           onDelete={() => void deleteGroupFromSidebar(menuGroup)}
           onClose={() => setGroupMenuState(null)}
         />

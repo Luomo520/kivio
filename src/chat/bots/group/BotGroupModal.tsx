@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, Trash2, Users, X } from 'lucide-react'
+import { Check, Globe, Trash2, Users, X } from 'lucide-react'
+import type { AutomationLinkedEnvironmentBots } from '../../../api/automationContracts'
 import { getSettingsCached, subscribeSettings } from '../../../api/settingsCache'
-import { api } from '../../../api/tauri'
+import { api, isTauriRuntime } from '../../../api/tauri'
 import type {
+  BotGroupRemoteMember,
   BotGroupReplyMode,
   BotGroupRoom,
   BotSummary,
@@ -10,7 +12,7 @@ import type {
 import { Button, IconButton } from '../../../components/Button'
 import { notifyError } from '../../../components/appNoticeStore'
 import type { Lang } from '../../../components/i18n'
-import { SearchInput, Select } from '../../../settings/public/controls'
+import { SearchInput, Select, TextArea } from '../../../settings/public/controls'
 import type { AgentRuntimeConfig } from '../../types'
 import { BotAvatar } from '../BotAvatar'
 import {
@@ -68,12 +70,31 @@ export function BotGroupModal({
 
   const [name, setName] = useState('')
   const [nameEdited, setNameEdited] = useState(false)
+  const [instructions, setInstructions] = useState('')
   const [pickedIds, setPickedIds] = useState<string[]>([])
+  const [pickedRemotes, setPickedRemotes] = useState<BotGroupRemoteMember[]>([])
+  const [peerEnvs, setPeerEnvs] = useState<AutomationLinkedEnvironmentBots[]>([])
   const [replyModeVal, setReplyModeVal] = useState<string>('mentions')
   const [defaultAgentRuntime, setDefaultAgentRuntime] = useState<AgentRuntimeConfig | null>(null)
   const [search, setSearch] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const initializedKeyRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (!open || !isTauriRuntime() || typeof api.automationPeerBots !== 'function') return
+    let disposed = false
+    void api
+      .automationPeerBots()
+      .then((snap) => {
+        if (!disposed) setPeerEnvs(snap.environments ?? [])
+      })
+      .catch(() => {
+        if (!disposed) setPeerEnvs([])
+      })
+    return () => {
+      disposed = true
+    }
+  }, [open])
 
   useEffect(() => {
     if (!open) return
@@ -101,8 +122,10 @@ export function BotGroupModal({
     if (room) {
       setName(room.name)
       setNameEdited(true)
+      setInstructions(room.instructions ?? '')
       const existingIds = room.members.map((m) => m.botId)
       setPickedIds(existingIds)
+      setPickedRemotes(room.remoteMembers ?? [])
       setReplyModeVal(encodeReplyModeValue(room.replyMode))
     } else {
       const initialIds = bots.slice(0, 2).map((b) => b.id)
@@ -118,8 +141,10 @@ export function BotGroupModal({
       }
       const chosen = distinctInitial.length >= 2 ? distinctInitial : initialIds
       setPickedIds(chosen)
+      setPickedRemotes([])
       setName('')
       setNameEdited(false)
+      setInstructions('')
       setReplyModeVal(chosen[0] ? `bot:${chosen[0]}` : 'mentions')
     }
     setSearch('')
@@ -228,6 +253,40 @@ export function BotGroupModal({
     })
   }
 
+  const toggleRemotePick = (
+    env: AutomationLinkedEnvironmentBots,
+    entry: AutomationLinkedEnvironmentBots['bots'][number],
+  ) => {
+    if (submitting) return
+    const key = `remote:${env.environmentId}:${entry.id}`
+    setPickedRemotes((prev) => {
+      if (prev.some((rm) => rm.memberKey === key)) {
+        return prev.filter((rm) => rm.memberKey !== key)
+      }
+      if (pickedIds.length + prev.length >= MAX_GROUP_MEMBERS) {
+        notifyError(
+          zh
+            ? `单个群聊最多支持 ${MAX_GROUP_MEMBERS} 位数字员工。`
+            : `A group room supports up to ${MAX_GROUP_MEMBERS} bots.`,
+        )
+        return prev
+      }
+      return [
+        ...prev,
+        {
+          memberKey: key,
+          environmentId: env.environmentId,
+          environmentLabel: env.label,
+          botId: entry.id,
+          botName: entry.name,
+          avatar: entry.avatar ?? null,
+          color: entry.color ?? null,
+          soulSummary: entry.soulSummary ?? null,
+        },
+      ]
+    })
+  }
+
   const handleClose = () => {
     if (submitting) return
     onClose()
@@ -235,7 +294,7 @@ export function BotGroupModal({
 
   const handleSubmit = async () => {
     if (submitting) return
-    if (pickedIds.length < MIN_GROUP_MEMBERS) {
+    if (pickedIds.length + pickedRemotes.length < MIN_GROUP_MEMBERS) {
       notifyError(
         zh
           ? `请至少选择 ${MIN_GROUP_MEMBERS} 位数字员工组成群聊。`
@@ -246,6 +305,7 @@ export function BotGroupModal({
     const rawFinalName = effectiveName.trim() || suggestedName || (zh ? '数字员工群聊' : 'Bot Group')
     const finalName = [...rawFinalName].slice(0, MAX_GROUP_NAME_LENGTH).join('')
     const replyMode = decodeReplyModeValue(replyModeVal, pickedIds)
+    const trimmedInstructions = instructions.trim()
     setSubmitting(true)
     try {
       const saved = room
@@ -255,11 +315,16 @@ export function BotGroupModal({
             name: finalName,
             botIds: pickedIds,
             replyMode,
+            instructions: trimmedInstructions || null,
+            instructionsSet: true,
+            remoteMembers: pickedRemotes,
           })
         : await api.botGroupRoomCreate({
             name: finalName,
             botIds: pickedIds,
             replyMode,
+            instructions: trimmedInstructions || null,
+            remoteMembers: pickedRemotes.length > 0 ? pickedRemotes : null,
           })
       await refreshBotsSnapshot()
       onSaved(saved, !room)
@@ -353,8 +418,8 @@ export function BotGroupModal({
             />
             <p className="mt-1 truncate text-[12px] text-[var(--text-muted)]">
               {zh
-                ? `已选 ${pickedIds.length} 位成员 · 独立记忆与群席位上下文`
-                : `${pickedIds.length} selected · Independent memory & seat contexts`}
+                ? `已选 ${pickedIds.length + pickedRemotes.length} 位成员 · 独立记忆与群席位上下文`
+                : `${pickedIds.length + pickedRemotes.length} selected · Independent memory & seat contexts`}
             </p>
           </div>
         </div>
@@ -449,8 +514,80 @@ export function BotGroupModal({
                   </button>
                 )
               })}
+              {peerEnvs.some((env) => env.bots.length > 0) && (
+                <>
+                  <div className="flex items-center gap-1.5 border-y border-[var(--divider)] bg-[color-mix(in_srgb,var(--text)_3%,transparent)] px-3 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                    <Globe size={11.5} />
+                    <span>{zh ? '已连接远端设备 Bot' : 'Paired Remote Bots'}</span>
+                  </div>
+                  {peerEnvs.flatMap((env) =>
+                    env.bots.map((entry) => {
+                      const key = `remote:${env.environmentId}:${entry.id}`
+                      const picked = pickedRemotes.some((rm) => rm.memberKey === key)
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => toggleRemotePick(env, entry)}
+                          className={`kv-bot-group-member-card ${picked ? 'is-picked' : ''}`}
+                        >
+                          <BotAvatar
+                            avatar={entry.avatar ?? { kind: 'mascot', id: 'seahorse' }}
+                            color={entry.color ?? undefined}
+                            size={28}
+                            paused={entry.paused}
+                            roundedFull
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate text-[13px] font-medium text-[var(--text)]">
+                                {entry.name}
+                              </span>
+                              <span className="inline-flex items-center gap-0.5 rounded bg-[color-mix(in_srgb,var(--accent)_10%,transparent)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent)]">
+                                <Globe size={10} />
+                                {env.label}
+                              </span>
+                            </div>
+                            <p className="truncate text-[11.5px] text-[var(--text-muted)]">
+                              {entry.soulSummary || `@${entry.slug || entry.id}`}
+                            </p>
+                          </div>
+                          <span
+                            className={`flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border transition-colors ${
+                              picked
+                                ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
+                                : 'border-[var(--divider)] bg-transparent text-transparent'
+                            }`}
+                          >
+                            <Check size={11.5} strokeWidth={2.8} />
+                          </span>
+                        </button>
+                      )
+                    }),
+                  )}
+                </>
+              )}
             </div>
           )}
+        </div>
+
+        {/* Optional Group Instructions */}
+        <div className="space-y-1">
+          <span className="block text-[12px] font-medium text-[var(--text-muted)]">
+            {zh ? '群目标与规范（可选）' : 'Group instructions (optional)'}
+          </span>
+          <TextArea
+            value={instructions}
+            onChange={setInstructions}
+            rows={2}
+            maxRows={4}
+            placeholder={
+              zh
+                ? '例如：负责发版前产品与代码联审，先由主理人拆解任务再分派专家…'
+                : 'e.g. Pre-release product & engineering review; lead coordinates specialists…'
+            }
+            aria-label={zh ? '群目标与规范' : 'Group instructions'}
+          />
         </div>
 
         {/* Default Reply Mode */}
@@ -496,7 +633,7 @@ export function BotGroupModal({
           <Button
             variant="primary"
             size="sm"
-            disabled={submitting || pickedIds.length < MIN_GROUP_MEMBERS}
+            disabled={submitting || pickedIds.length + pickedRemotes.length < MIN_GROUP_MEMBERS}
             onClick={() => void handleSubmit()}
           >
             {submitting

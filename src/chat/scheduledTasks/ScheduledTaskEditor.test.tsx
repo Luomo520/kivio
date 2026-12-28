@@ -11,11 +11,14 @@ import { ScheduledRuntimeFields } from './ScheduledRuntimeFields'
 import { ScheduledTaskEditor } from './ScheduledTaskEditor'
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))
-vi.mock('../../api/tauri', () => ({ api: {
-  scheduledTaskPreview: vi.fn(), scheduledTaskSave: vi.fn(), scheduledTaskRunNow: vi.fn(),
-  scheduledTaskRuns: vi.fn(), onScheduledTasksChanged: vi.fn(),
-  thinkingCapabilitiesForModel: vi.fn(),
-} }))
+vi.mock('../../api/tauri', () => ({
+  isTauriRuntime: () => false,
+  api: {
+    scheduledTaskPreview: vi.fn(), scheduledTaskSave: vi.fn(), scheduledTaskRunNow: vi.fn(),
+    scheduledTaskRuns: vi.fn(), onScheduledTasksChanged: vi.fn(),
+    thinkingCapabilitiesForModel: vi.fn(),
+  },
+}))
 vi.mock('../api', async importOriginal => ({
   ...await importOriginal<typeof import('../api')>(),
   chatApi: {
@@ -539,7 +542,7 @@ describe('ScheduledTaskEditor', () => {
     const alert = await screen.findByRole('alert')
     expect(alert.getAttribute('title')).toBe(policyErr.message)
     expect(alert.textContent).not.toContain('RemoteHttpError:')
-    expect(screen.getByText(policyErr.message)).toBeInTheDocument()
+    expect(alert.textContent).toBe(policyErr.message)
     expect(saveBtn).not.toBeDisabled()
   })
 

@@ -118,12 +118,15 @@ pub(crate) async fn chat_save_pasted_image(
                 path,
                 name,
                 mime_type,
-            } => Ok(serde_json::json!({
-                "success": true,
-                "path": path.to_string_lossy(),
-                "name": name,
-                "mimeType": mime_type,
-            })),
+            } => {
+                let clean_path = crate::utils::strip_windows_verbatim_prefix(path);
+                Ok(serde_json::json!({
+                    "success": true,
+                    "path": clean_path.to_string_lossy(),
+                    "name": name,
+                    "mimeType": mime_type,
+                }))
+            }
             PastedImageSave::Failed { error } => Ok(serde_json::json!({
                 "success": false,
                 "error": error,
@@ -141,11 +144,14 @@ pub(crate) async fn chat_save_pasted_attachment(
 ) -> Result<serde_json::Value, String> {
     crate::host::async_runtime::spawn_blocking(move || {
         match save_pasted_attachment(&name, &data_base64)? {
-            PastedAttachmentSave::Saved { path, name } => Ok(serde_json::json!({
-                "success": true,
-                "path": path.to_string_lossy(),
-                "name": name,
-            })),
+            PastedAttachmentSave::Saved { path, name } => {
+                let clean_path = crate::utils::strip_windows_verbatim_prefix(path);
+                Ok(serde_json::json!({
+                    "success": true,
+                    "path": clean_path.to_string_lossy(),
+                    "name": name,
+                }))
+            }
             PastedAttachmentSave::Failed { error } => Ok(serde_json::json!({
                 "success": false,
                 "error": error,

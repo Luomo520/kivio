@@ -171,10 +171,40 @@ pub async fn save_task(
         }
         TaskTarget::Conversation { conversation_id } => {
             let conversation_id = conversation_id.trim().to_string();
-            if crate::chat::storage::load_conversation(app, &conversation_id).is_err() {
+            if let Some((group_id, thread_id)) =
+                kivio_work::scheduled_tasks::types::parse_group_room_target(&conversation_id)
+            {
+                let room = crate::bots::service(app)
+                    .store
+                    .get_group_room(group_id)
+                    .map_err(|_| "选择的 Bot 群聊不存在".to_string())?;
+                if let Some(tid) = thread_id {
+                    let _ = room.active_members(Some(tid))?;
+                }
+                conversation_id
+            } else if crate::chat::storage::load_conversation(app, &conversation_id).is_err() {
                 return Err("选择的对话不存在".into());
+            } else {
+                conversation_id
             }
-            conversation_id
+        }
+        TaskTarget::GroupRoom {
+            group_id,
+            thread_id,
+        } => {
+            let gid = group_id.trim();
+            let room = crate::bots::service(app)
+                .store
+                .get_group_room(gid)
+                .map_err(|_| "选择的 Bot 群聊不存在".to_string())?;
+            if let Some(tid) = thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let _ = room.active_members(Some(tid))?;
+            }
+            kivio_work::scheduled_tasks::types::format_group_room_target(gid, thread_id.as_deref())
         }
     };
     input.target = TaskTarget::Conversation { conversation_id };
@@ -486,6 +516,46 @@ impl execution::TaskHost for AppHandle {
         };
         use execution::Delivery;
         let task = turn.task;
+        if let Some((group_id, thread_id)) =
+            kivio_work::scheduled_tasks::types::parse_group_room_target(&task.conversation_id)
+        {
+            if *turn.cancelled.borrow() || !(turn.ready)("group-room-dispatch") {
+                return Delivery::Cancelled;
+            }
+            match crate::bots::groups::send_automated_trigger(
+                self,
+                group_id,
+                thread_id,
+                "schedule",
+                &task.id,
+                &task.name,
+                &turn.prompt,
+            )
+            .await
+            {
+                Ok(msg) => {
+                    (turn.saved)();
+                    (turn.finished)();
+                    return Delivery::Sent {
+                        user_message_id: msg.id,
+                        assistant_message_id: None,
+                        reply_text: format!("已触发群聊「{group_id}」定时任务执行。"),
+                        no_change: false,
+                        usage: None,
+                    };
+                }
+                Err(message) => {
+                    (turn.finished)();
+                    let binding_missing = crate::bots::try_service(self)
+                        .and_then(|b| b.store.get_group_room(group_id).ok())
+                        .is_none();
+                    return Delivery::Failed {
+                        binding_missing,
+                        message,
+                    };
+                }
+            }
+        }
         let turn_started_at = now_secs();
         let outcome = send_user_message_when_idle(
             self,

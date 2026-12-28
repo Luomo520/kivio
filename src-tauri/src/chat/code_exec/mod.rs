@@ -69,19 +69,19 @@ static CONVERSATION_SUBCALL_RATES: LazyLock<SyncMutex<HashMap<String, VecDeque<I
 
 /// Tool definition for Kivio's native `code_exec` tool.
 ///
-/// Description is intentionally 6 concise lines, negative-trigger-first; no extra
-/// system prompt section is injected.
+/// Description is intentionally 6 concise lines, positive-scenario-first with a light
+/// direct-call guardrail for 1-2 simple calls; no extra system prompt section is injected.
 pub(crate) fn native_code_exec_tool() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__code_exec".to_string(),
         name: CODE_EXEC_NAME.to_string(),
         description: "\
-Use ONLY for >=3 chained/parallel tool calls, loops/pagination, or filtering >10KB outputs in one turn.
-Do NOT wrap 1-2 simple calls or a single edit; invoke those tools directly instead.
-Executes plain ES2023 JavaScript only (no TypeScript, fs, fetch, or timers).
-Call tools via `await tools.<name>(args)` or `await tools[\"exact\"](args)`; return the final value (or `console.log`).
-Return values: `read` -> raw unnumbered string; structured/JSON tools -> JS objects/arrays; `bash` -> `{output, exit_code, truncated}`.
-Use `await tools.tool_search({query})` (or top-level `tool_search`) to inspect on-demand tool signatures."
+Prefer this tool to run >=3 chained/parallel tool calls, loops/pagination, or filter/aggregate large (>10KB) outputs in one turn instead of multiple back-and-forth rounds.
+Great for batching `tools.glob` + parallel `tools.read`, multi-query `tools.web_search`/`tools.web_fetch`, `tools.knowledge_search`, or MCP queries; for 1-2 simple calls or a single edit, invoke those tools directly.
+Runs ES2023 JavaScript in an isolated sandbox (no direct fs/fetch/timers; type-only TS annotations are stripped) with `Promise.all` support.
+Invoke any available tool via `await tools.<name>(args)` or `await tools[\"exact\"](args)` and `return` a concise final result (or `console.log`).
+Return shapes: `read` -> raw string; `glob` -> `{matches:[{path}], truncated}`; `grep` -> `{matches:[{path,line,text}], files?}`; `web_search` -> `{queries, citations:[{title,url,snippet}]}`; `knowledge_search` -> `{hits}`; `bash` -> `{output, exit_code, truncated}`; other JSON/MCP tools -> parsed object/array.
+Discover on-demand/MCP tool signatures via `await tools.tool_search({query})` (or top-level `tool_search`)."
             .to_string(),
         source: "native".to_string(),
         server_id: None,
@@ -250,6 +250,24 @@ impl CallableCatalog {
             engine_names.push((ident, wire.clone()));
             by_wire.insert(wire, tool);
         }
+
+        // Also offer raw MCP tool names (e.g. `tools.list_tickets`) as collision-checked aliases
+        // matching `tool_on_demand::find_for_call` whenever they don't collide with any exact wire,
+        // reserved native alias, or inner-denylisted native tool name.
+        let mut mcp_raw_aliases: Vec<(String, String)> = Vec::new();
+        for (wire, tool) in &by_wire {
+            if tool.source == "mcp" {
+                let raw_ident = sanitize_js_ident(&tool.name);
+                if raw_ident != *wire
+                    && !by_wire.contains_key(&raw_ident)
+                    && !is_inner_denylisted_name(&raw_ident)
+                    && crate::mcp::types::apply_reserved_wire_alias(&raw_ident) == raw_ident
+                {
+                    mcp_raw_aliases.push((raw_ident, wire.clone()));
+                }
+            }
+        }
+        engine_names.extend(mcp_raw_aliases);
 
         Self {
             by_wire,
@@ -2385,7 +2403,7 @@ fn format_final_output(
             }
             if kind == "TypeError" && !progress_state.entries.is_empty() {
                 parts.push(
-                    "Hint: `tools.read` returns a raw string, `tools.bash` returns `{output, exit_code, truncated}`, and structured/JSON tools return JS objects/arrays directly (not `{text, data}` wrappers). Check `tools.tool_search({query})` for exact signatures."
+                    "Hint: `tools.read` returns a raw string; `tools.glob` returns `{matches:[{path}], truncated}`; `tools.grep` returns `{matches:[{path,line,text}], files?}`; `tools.web_search` returns `{queries, citations:[{title,url,snippet}]}`; `tools.knowledge_search` returns `{hits}`; `tools.bash` returns `{output, exit_code, truncated}`; other JSON/MCP tools return JS objects/arrays directly. Call `tools.tool_search({query})` for exact signatures."
                         .to_string(),
                 );
             }

@@ -44,8 +44,10 @@ import type {
   BotCreatedResult,
   BotCreateInput,
   BotGroupCreateInput,
+  BotGroupMemoryDocument,
   BotGroupMessage,
   BotGroupRoom,
+  BotGroupSendFromChatInput,
   BotGroupSendInput,
   BotGroupThreadCreated,
   BotGroupTranscriptPage,
@@ -3016,15 +3018,55 @@ export const api = {
     }),
   botGroupRoomContinue: (groupId: string, messageId: string) =>
     invokeEntity<void>('bot_group_room_continue', { groupId, messageId }),
+  botGroupRoomRetryTurn: (groupId: string, operationId: string) =>
+    invokeEntity<BotGroupMessage>('bot_group_room_retry_turn', { groupId, operationId }),
+  botGroupRoomReassignTurn: (groupId: string, operationId: string, newBotId: string) =>
+    invokeEntity<BotGroupMessage>('bot_group_room_reassign_turn', { groupId, operationId, newBotId }),
+  botGroupRoomArchive: (groupId: string, archived: boolean) =>
+    invokeEntity<BotGroupRoom>('bot_group_room_archive', { groupId, archived }),
+  botGroupRoomMarkRead: (groupId: string, sequence?: number | null) =>
+    invokeEntity<BotGroupRoom>('bot_group_room_mark_read', {
+      groupId,
+      ...(sequence != null ? { sequence } : {}),
+    }),
+  botGroupRoomMemoryRead: (groupId: string) =>
+    invokeEntity<BotGroupMemoryDocument>('bot_group_room_memory_read', { groupId }),
+  botGroupRoomMemoryWrite: (
+    groupId: string,
+    content: string,
+    expectedSignature?: string | null,
+  ) =>
+    invokeEntity<BotGroupMemoryDocument>('bot_group_room_memory_write', {
+      groupId,
+      content,
+      expectedSignature: expectedSignature ?? null,
+    }),
   botGroupThreadCreate: (groupId: string, title?: string | null) =>
     invokeEntity<BotGroupThreadCreated>('bot_group_thread_create', {
       groupId,
+      title: title ?? null,
+    }),
+  botGroupThreadFork: (groupId: string, sourceMessageId: string, title?: string | null) =>
+    invokeEntity<BotGroupThreadCreated>('bot_group_thread_fork', {
+      groupId,
+      sourceMessageId,
       title: title ?? null,
     }),
   botGroupThreadRename: (groupId: string, threadId: string, title: string) =>
     invokeEntity<BotGroupRoom>('bot_group_thread_rename', { groupId, threadId, title }),
   botGroupThreadDelete: (groupId: string, threadId: string) =>
     invokeEntity<BotGroupRoom>('bot_group_thread_delete', { groupId, threadId }),
+  botGroupRoomSendFromChat: (input: BotGroupSendFromChatInput) =>
+    invokeEntity<BotGroupMessage>('bot_group_room_send_from_chat', {
+      groupId: input.groupId,
+      threadId: input.threadId ?? null,
+      sourceConversationId: input.sourceConversationId,
+      sourceTitle: input.sourceTitle ?? null,
+      brief: input.brief,
+      recipients: input.recipients ?? null,
+      note: input.note ?? false,
+      attachmentPaths: input.attachmentPaths ?? null,
+    }),
   onBotGroupRoomChanged: (listener: (groupId: string) => void) =>
     on<string>('bot-group-room-changed', listener),
   botsListTemplates: () => invokeEntity<BotTemplate[]>('bots_list_templates'),

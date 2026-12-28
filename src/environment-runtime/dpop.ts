@@ -1,3 +1,5 @@
+import { p256 } from '@noble/curves/nist.js'
+import { sha256 } from '@noble/hashes/sha2.js'
 import {
   clientPrivateStoreRead,
   clientPrivateStoreWrite,
@@ -39,12 +41,41 @@ function utf8Bytes(text: string): Uint8Array {
   return new TextEncoder().encode(text)
 }
 
+function hasSubtleCrypto(): boolean {
+  return (
+    typeof globalThis.crypto?.subtle?.digest === 'function' &&
+    typeof globalThis.crypto?.subtle?.generateKey === 'function' &&
+    typeof globalThis.crypto?.subtle?.exportKey === 'function' &&
+    typeof globalThis.crypto?.subtle?.importKey === 'function' &&
+    typeof globalThis.crypto?.subtle?.sign === 'function'
+  )
+}
+
+function base64UrlDecode(encoded: string): Uint8Array | null {
+  if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) return null
+  try {
+    const padded =
+      encoded.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (encoded.length % 4)) % 4)
+    const binary = atob(padded)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    return bytes
+  } catch {
+    return null
+  }
+}
+
 export async function sha256Base64Url(input: string | Uint8Array): Promise<string> {
   const data = typeof input === 'string' ? utf8Bytes(input) : input
-  const copy = new Uint8Array(data.byteLength)
-  copy.set(data)
-  const digest = await crypto.subtle.digest('SHA-256', copy)
-  return base64UrlEncode(new Uint8Array(digest))
+  if (hasSubtleCrypto()) {
+    const copy = new Uint8Array(data.byteLength)
+    copy.set(data)
+    const digest = await crypto.subtle.digest('SHA-256', copy)
+    return base64UrlEncode(new Uint8Array(digest))
+  }
+  return base64UrlEncode(sha256(data))
 }
 
 /**
@@ -133,16 +164,31 @@ export async function createDpopProof(input: {
   return `${headerSegment}.${payloadSegment}.${base64UrlEncode(signature)}`
 }
 
-interface StoredBrowserDpopRecord {
+interface StoredBrowserCryptoKeyRecord {
   readonly privateKey: CryptoKey
   readonly publicJwk: DpopPublicJwk
   readonly thumbprint: string
 }
 
+interface StoredBrowserJwkRecord {
+  readonly privateJwk: JsonWebKey
+  readonly publicJwk: DpopPublicJwk
+  readonly thumbprint: string
+}
+
+type StoredBrowserDpopRecord = StoredBrowserCryptoKeyRecord | StoredBrowserJwkRecord
+
 interface StoredDesktopDpopJwkRecord {
   readonly privateJwk: JsonWebKey
   readonly publicJwk: DpopPublicJwk
   readonly thumbprint: string
+}
+
+function extractP256SecretKey(privateJwk: JsonWebKey | undefined): Uint8Array | null {
+  if (!privateJwk || typeof privateJwk.d !== 'string') return null
+  const bytes = base64UrlDecode(privateJwk.d)
+  if (!bytes || bytes.length !== 32 || !p256.utils.isValidSecretKey(bytes)) return null
+  return bytes
 }
 
 function isValidPublicJwk(value: unknown): value is DpopPublicJwk {
@@ -185,13 +231,25 @@ async function readIndexedDbDpopRecord(): Promise<StoredBrowserDpopRecord | null
     if (
       typeof result === 'object' &&
       result !== null &&
-      'privateKey' in result &&
       'publicJwk' in result &&
       'thumbprint' in result
     ) {
-      const rec = result as StoredBrowserDpopRecord
+      const rec = result as Record<string, unknown>
       if (isValidPublicJwk(rec.publicJwk) && typeof rec.thumbprint === 'string') {
-        return rec
+        if ('privateKey' in rec && rec.privateKey) {
+          return {
+            privateKey: rec.privateKey as CryptoKey,
+            publicJwk: rec.publicJwk,
+            thumbprint: rec.thumbprint,
+          }
+        }
+        if ('privateJwk' in rec && typeof rec.privateJwk === 'object' && rec.privateJwk !== null) {
+          return {
+            privateJwk: rec.privateJwk as JsonWebKey,
+            publicJwk: rec.publicJwk,
+            thumbprint: rec.thumbprint,
+          }
+        }
       }
     }
     return null
@@ -234,6 +292,47 @@ function makeProofKey(privateKey: CryptoKey, publicJwk: DpopPublicJwk, thumbprin
   }
 }
 
+function makeFallbackProofKey(
+  secretKey: Uint8Array,
+  publicJwk: DpopPublicJwk,
+  thumbprint: string,
+): DpopProofKey {
+  const keyCopy = new Uint8Array(secretKey)
+  return {
+    publicJwk,
+    thumbprint,
+    verificationCode: connectDeviceVerificationCode(thumbprint),
+    sign: async (signingInput: Uint8Array) => {
+      const sig = p256.sign(signingInput, keyCopy, {
+        prehash: true,
+        lowS: true,
+        format: 'compact',
+      })
+      return new Uint8Array(sig)
+    },
+  }
+}
+
+async function generateFallbackKeyMaterial(): Promise<{
+  secretKey: Uint8Array
+  privateJwk: JsonWebKey
+  publicJwk: DpopPublicJwk
+  thumbprint: string
+}> {
+  const secretKey = p256.utils.randomSecretKey()
+  const uncompressed = p256.getPublicKey(secretKey, false)
+  if (uncompressed.length !== 65 || uncompressed[0] !== 0x04) {
+    throw new Error('Generated P-256 public key is invalid')
+  }
+  const x = base64UrlEncode(uncompressed.subarray(1, 33))
+  const y = base64UrlEncode(uncompressed.subarray(33, 65))
+  const d = base64UrlEncode(secretKey)
+  const publicJwk: DpopPublicJwk = { kty: 'EC', crv: 'P-256', x, y }
+  const privateJwk: JsonWebKey = { kty: 'EC', crv: 'P-256', x, y, d, ext: true }
+  const thumbprint = await computeDpopJwkThumbprint(publicJwk)
+  return { secretKey, privateJwk, publicJwk, thumbprint }
+}
+
 async function generateFreshKeyMaterial(): Promise<{
   privateKeyNonExtractable: CryptoKey
   privateJwk: JsonWebKey
@@ -273,11 +372,13 @@ let cachedKeyPromise: Promise<DpopProofKey> | null = null
  * Loads or creates the device's persistent ES256 DPoP keypair:
  * - Desktop (`isTauriRuntime()`): persisted in `app_data_dir()/kivio_link/client_dpop_key.json`
  *   (0700/0600 atomic JSON via Desktop IPC, ZERO OS Keychain!).
- * - Web/PWA: stored as a non-extractable (`extractable: false`) WebCrypto `CryptoKey` in IndexedDB.
+ * - Web/PWA (secure context): stored as a non-extractable (`extractable: false`) WebCrypto `CryptoKey` in IndexedDB.
+ * - Web on plain HTTP LAN (`crypto.subtle` unavailable): uses a pure-JS P-256 fallback persisted as JWK in IndexedDB.
  */
 export function loadOrCreateDpopProofKey(): Promise<DpopProofKey> {
   if (cachedKeyPromise) return cachedKeyPromise
   cachedKeyPromise = (async () => {
+    const subtleAvailable = hasSubtleCrypto()
     if (safeIsTauriRuntime()) {
       const raw = await clientPrivateStoreRead('dpop_key')
       if (raw !== null) {
@@ -288,10 +389,16 @@ export function loadOrCreateDpopProofKey(): Promise<DpopProofKey> {
           if (isValidPublicJwk(publicJwk) && privateJwk?.x === publicJwk.x && privateJwk.y === publicJwk.y) {
             const computed = await computeDpopJwkThumbprint(publicJwk)
             if (!thumbprint || computed === thumbprint) {
-              const imported = await crypto.subtle.importKey(
-                'jwk', privateJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign'],
-              )
-              return makeProofKey(imported, publicJwk, computed)
+              if (subtleAvailable) {
+                const imported = await crypto.subtle.importKey(
+                  'jwk', privateJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign'],
+                )
+                return makeProofKey(imported, publicJwk, computed)
+              }
+              const secretKey = extractP256SecretKey(privateJwk)
+              if (secretKey) {
+                return makeFallbackProofKey(secretKey, publicJwk, computed)
+              }
             }
           }
         } catch {
@@ -299,27 +406,64 @@ export function loadOrCreateDpopProofKey(): Promise<DpopProofKey> {
         }
         throw new Error('无法读取已保存的设备身份。已保留原记录，请检查本机私有存储或恢复备份。')
       }
-      const fresh = await generateFreshKeyMaterial()
+      if (subtleAvailable) {
+        const fresh = await generateFreshKeyMaterial()
+        const record: StoredDesktopDpopJwkRecord = {
+          privateJwk: fresh.privateJwk,
+          publicJwk: fresh.publicJwk,
+          thumbprint: fresh.thumbprint,
+        }
+        await clientPrivateStoreWrite('dpop_key', JSON.stringify(record))
+        return makeProofKey(fresh.privateKeyNonExtractable, fresh.publicJwk, fresh.thumbprint)
+      }
+      const fresh = await generateFallbackKeyMaterial()
       const record: StoredDesktopDpopJwkRecord = {
         privateJwk: fresh.privateJwk,
         publicJwk: fresh.publicJwk,
         thumbprint: fresh.thumbprint,
       }
       await clientPrivateStoreWrite('dpop_key', JSON.stringify(record))
-      return makeProofKey(fresh.privateKeyNonExtractable, fresh.publicJwk, fresh.thumbprint)
+      return makeFallbackProofKey(fresh.secretKey, fresh.publicJwk, fresh.thumbprint)
     }
 
     const existing = await readIndexedDbDpopRecord()
     if (existing) {
-      return makeProofKey(existing.privateKey, existing.publicJwk, existing.thumbprint)
+      if ('privateKey' in existing && subtleAvailable) {
+        return makeProofKey(existing.privateKey, existing.publicJwk, existing.thumbprint)
+      }
+      if ('privateJwk' in existing) {
+        const secretKey = extractP256SecretKey(existing.privateJwk)
+        if (secretKey) {
+          if (subtleAvailable) {
+            try {
+              const imported = await crypto.subtle.importKey(
+                'jwk', existing.privateJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign'],
+              )
+              return makeProofKey(imported, existing.publicJwk, existing.thumbprint)
+            } catch {
+              // Fall through to pure-JS signer with the same key material.
+            }
+          }
+          return makeFallbackProofKey(secretKey, existing.publicJwk, existing.thumbprint)
+        }
+      }
     }
-    const fresh = await generateFreshKeyMaterial()
+    if (subtleAvailable) {
+      const fresh = await generateFreshKeyMaterial()
+      await writeIndexedDbDpopRecord({
+        privateKey: fresh.privateKeyNonExtractable,
+        publicJwk: fresh.publicJwk,
+        thumbprint: fresh.thumbprint,
+      })
+      return makeProofKey(fresh.privateKeyNonExtractable, fresh.publicJwk, fresh.thumbprint)
+    }
+    const fresh = await generateFallbackKeyMaterial()
     await writeIndexedDbDpopRecord({
-      privateKey: fresh.privateKeyNonExtractable,
+      privateJwk: fresh.privateJwk,
       publicJwk: fresh.publicJwk,
       thumbprint: fresh.thumbprint,
     })
-    return makeProofKey(fresh.privateKeyNonExtractable, fresh.publicJwk, fresh.thumbprint)
+    return makeFallbackProofKey(fresh.secretKey, fresh.publicJwk, fresh.thumbprint)
   })().catch((error) => {
     cachedKeyPromise = null
     throw error

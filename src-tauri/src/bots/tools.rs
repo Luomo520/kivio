@@ -89,6 +89,9 @@ pub fn append_tools(
             send_def.restrict_to_read_only_calls("plan");
         }
         tools.push(send_def);
+        if super::group_mentions::is_bot_group_seat_conversation_id(conversation_id) {
+            tools.push(bot_group_history_definition());
+        }
     } else if can_mount_ordinary_bot_send(app, conversation_id) {
         let mut send_def = bot_send_definition_for(false);
         if plan_mode {
@@ -104,7 +107,7 @@ pub fn mcp_definitions_for_conversation(
     writable: bool,
 ) -> Vec<Value> {
     let is_bot_conv = resolve_conversation_bot_id(app, conversation_id).is_some();
-    let mut defs = Vec::with_capacity(3);
+    let mut defs = Vec::with_capacity(4);
     if is_bot_conv {
         defs.push(bot_items_definition());
         if writable {
@@ -114,6 +117,9 @@ pub fn mcp_definitions_for_conversation(
             app,
             conversation_id,
         )));
+        if super::group_mentions::is_bot_group_seat_conversation_id(conversation_id) {
+            defs.push(bot_group_history_definition());
+        }
     } else if super::try_service(app).is_some() && (writable || has_any_bots(app)) {
         defs.push(bot_send_definition_for(false));
     }
@@ -160,6 +166,39 @@ pub fn bot_memory_forget_definition() -> ChatToolDefinition {
 
 pub fn bot_send_definition() -> ChatToolDefinition {
     bot_send_definition_for(true)
+}
+
+pub fn bot_group_history_definition() -> ChatToolDefinition {
+    ChatToolDefinition {
+        id: "native__bot_group_history".into(),
+        name: BOT_GROUP_HISTORY_TOOL.into(),
+        description: BOT_GROUP_HISTORY_DESCRIPTION.into(),
+        source: "native".into(),
+        server_id: None,
+        server_name: Some("Kivio".into()),
+        input_schema: bot_group_history_input_schema(),
+        sensitive: false,
+        annotations: None,
+        output_schema: None,
+    }
+}
+
+pub fn call_native_bot_group_history<'a>(
+    app: &'a AppHandle,
+    ctx: &'a NativeToolContext<'a>,
+    _tool_name: &'a str,
+    arguments: Value,
+) -> NativeToolFuture<'a> {
+    Box::pin(async move {
+        let out = execute_bot_tool(
+            app,
+            &ctx.conversation_id,
+            BOT_GROUP_HISTORY_TOOL,
+            &arguments,
+        )
+        .await?;
+        Ok(text_result(out))
+    })
 }
 
 pub fn bot_send_definition_for(include_remote: bool) -> ChatToolDefinition {
@@ -503,6 +542,33 @@ pub async fn execute_bot_tool(
                 other => Err(format!("不支持的 bot_items action: {other}")),
             }
         }
+        BOT_GROUP_HISTORY_TOOL => {
+            let before_sequence = arguments
+                .get("before_sequence")
+                .or_else(|| arguments.get("beforeSequence"))
+                .and_then(Value::as_i64);
+            let limit = arguments
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let query = arguments.get("query").and_then(Value::as_str);
+            let message_id = arguments
+                .get("message_id")
+                .or_else(|| arguments.get("messageId"))
+                .and_then(Value::as_str);
+            let offset = arguments
+                .get("offset")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            bots.store.query_group_history(
+                conversation_id,
+                before_sequence,
+                limit,
+                query,
+                message_id,
+                offset,
+            )
+        }
         BOT_MEMORY_FORGET_TOOL => {
             let bot = caller_bot
                 .ok_or_else(|| "当前对话不属于任何 Bot，无法调用 bot_memory_forget".to_string())?;
@@ -765,6 +831,13 @@ pub async fn execute_bot_tool(
                                 reply_to: None,
                                 kind: None,
                                 operation_key: args.operation_key.clone(),
+                                group_id: None,
+                                thread_id: None,
+                                brief: None,
+                                recipients: None,
+                                note: None,
+                                fact: None,
+                                attachments: None,
                             };
                             Some(
                                 super::direct::write(
@@ -1003,6 +1076,54 @@ pub async fn execute_bot_tool(
                     .await?;
                     super::emit_changed(app);
                     Ok(serde_json::to_value(receipt).map_err(|e| e.to_string())?)
+                }
+                "list_groups" => super::groups::cross_chat_list_groups(app),
+                "send_to_group" => {
+                    if super::group_mentions::is_bot_group_seat_conversation_id(conversation_id) {
+                        return Err(
+                            "群聊席位内无需使用 send_to_group，请使用 assign / transfer / send 与同群队友协作"
+                                .into(),
+                        );
+                    }
+                    if let Some(conv) = loaded_conv.as_ref() {
+                        if (crate::chat::orchestration::is_read_only(conv)
+                            && !conv.agent_runtime.is_chat())
+                            || (conv.archived && !is_headless_automation)
+                        {
+                            return Err("当前会话没有向群聊派发任务的权限".into());
+                        }
+                    }
+                    let title = loaded_conv.as_ref().and_then(|c| {
+                        let t = c.title.trim();
+                        (!t.is_empty()
+                            && t != crate::chat::commands::title::PLACEHOLDER_CONVERSATION_TITLE)
+                            .then(|| t.to_string())
+                    });
+                    super::groups::cross_chat_send_to_group(
+                        app,
+                        conversation_id,
+                        title.as_deref(),
+                        &args,
+                    )
+                    .await
+                }
+                "assign" => {
+                    if !super::group_mentions::is_bot_group_seat_conversation_id(conversation_id) {
+                        return Err("action=assign 仅支持在 Bot 群聊席位会话内调用".into());
+                    }
+                    super::groups::in_group_peer_assign(app, conversation_id, &args).await
+                }
+                "transfer" => {
+                    if !super::group_mentions::is_bot_group_seat_conversation_id(conversation_id) {
+                        return Err("action=transfer 仅支持在 Bot 群聊席位会话内调用".into());
+                    }
+                    super::groups::in_group_peer_transfer(app, conversation_id, &args).await
+                }
+                "remember" => {
+                    if !super::group_mentions::is_bot_group_seat_conversation_id(conversation_id) {
+                        return Err("action=remember 仅支持在 Bot 群聊席位会话内调用".into());
+                    }
+                    super::groups::in_group_remember(app, conversation_id, &args)
                 }
                 other => Err(format!("不支持的 bot_send action: {other}")),
             }

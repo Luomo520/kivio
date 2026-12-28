@@ -69,13 +69,10 @@ export async function verifyHostBrowser(primary, peer, check, phase, restartPeer
         await code.fill('not-a-one-time-pairing-code')
         await submit.click()
         await error.waitFor()
-        check(logins === 0, 'sent a non-pairing credential over LAN HTTP')
+        check(grants === 1 && logins === 0, 'failed LAN DPoP request fell back to cookie authentication')
+        grants = 0
         pairingCode = await target.pair()
-        await page.goto(lan + '/?host=' + encodeURIComponent(peer.origin) + '#pair=' + encodeURIComponent(pairingCode),
-          { waitUntil: 'domcontentloaded' })
-        await error.waitFor()
-        check(logins === 0 && grants === 0, 'sent a LAN pairing code with a foreign target')
-        // Simulate a fresh scan even when both codes point at the same page.
+        // Simulate a fresh QR scan on the plain HTTP LAN origin using pure-JS ES256 DPoP fallback.
         await page.goto('about:blank')
         await page.goto(lan + '/#pair=' + encodeURIComponent(pairingCode), { waitUntil: 'domcontentloaded' })
       } else {
@@ -103,11 +100,13 @@ export async function verifyHostBrowser(primary, peer, check, phase, restartPeer
       }
       if (insecure) {
         check(!page.url().includes(pairingCode) && !new URL(page.url()).hash.includes('pair='), 'LAN pairing fragment retained')
-        check(logins === 1 && grants === 0, 'unexpected LAN pairing exchange')
-        phase(name + ' cookie recovery')
+        check(logins === 0 && grants === 1, 'unexpected LAN pairing exchange')
+        phase(name + ' paired device reload')
+        rpcCount = 0
         await page.reload({ waitUntil: 'domcontentloaded' })
         await connected.waitFor({ state: 'attached' })
-        check(logins === 1, 'LAN reload repeated the login')
+        await expect.poll(() => rpcCount).toBeGreaterThan(0)
+        check(logins === 0 && grants === 1, 'LAN reload repeated pairing or downgraded authentication')
         phase(name + ' logout')
         await signOutFromSettings(page)
         await code.waitFor()

@@ -173,6 +173,60 @@ describe('ES256 DPoP Crypto, Pairing Fragment Wipe & Authorization Service', () 
     expect(typeof payload.jti).toBe('string')
   })
 
+  it('falls back to pure-JS ES256/SHA-256 when crypto.subtle is unavailable on plain HTTP LAN pages', async () => {
+    const realCrypto = globalThis.crypto
+    const realSubtle = realCrypto.subtle
+    vi.stubGlobal('crypto', {
+      getRandomValues: (arr: Uint8Array) => realCrypto.getRandomValues(arr),
+      subtle: undefined,
+    })
+
+    const key = await loadOrCreateDpopProofKey()
+    expect(key.publicJwk.kty).toBe('EC')
+    expect(key.publicJwk.crv).toBe('P-256')
+    expect(key.thumbprint).toBe(await computeDpopJwkThumbprint(key.publicJwk))
+
+    const url = 'http://192.168.5.25:3774/oauth/token'
+    const proof = await createDpopProof({
+      method: 'POST',
+      url,
+      accessToken: 'tok_lan_123',
+      key,
+      nowMs: 1_700_000_000_000,
+    })
+    const [headerSeg, payloadSeg, sigSeg] = proof.split('.')
+    expect(headerSeg && payloadSeg && sigSeg).toBeTruthy()
+    const payload = decodeJwtPart(payloadSeg!)
+    expect(payload.htu).toBe(url)
+    expect(typeof payload.ath).toBe('string')
+
+    // Cross-verify pure-JS signature & SHA-256 ath using real WebCrypto
+    const expectedAthDigest = await realSubtle.digest('SHA-256', new TextEncoder().encode('tok_lan_123'))
+    const expectedAth = btoa(String.fromCharCode(...new Uint8Array(expectedAthDigest)))
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '')
+    expect(payload.ath).toBe(expectedAth)
+
+    const verifyKey = await realSubtle.importKey(
+      'jwk',
+      { ...key.publicJwk, ext: true },
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify'],
+    )
+    const sigPadded = sigSeg!.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (sigSeg!.length % 4)) % 4)
+    const sigBytes = Uint8Array.from(atob(sigPadded), (c) => c.charCodeAt(0))
+    expect(sigBytes.byteLength).toBe(64)
+    const valid = await realSubtle.verify(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      verifyKey,
+      sigBytes,
+      new TextEncoder().encode(`${headerSeg}.${payloadSeg}`),
+    )
+    expect(valid).toBe(true)
+  })
+
   it('parses #pair= pairing links and immediately wipes window.location.hash via history.replaceState', () => {
     const parsedFull = parsePairingInput(
       'https://studio.local:8443/?label=Studio%20Mac#pair=KIVIO_PAIR_SECRET_99',

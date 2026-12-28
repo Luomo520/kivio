@@ -25,9 +25,10 @@ use kivio_remote::remote_web::policy::{
     allowed_asset, authorize_rpc_command, bot_watch_path_allowed, canonical_file,
     has_native_channel_arg, is_host_privileged_automation_node,
     scheduled_task_precheck_forbidden_raw, validate_create_project_args_for_tier,
-    validate_im_channel_json_for_tier, validate_media_reference_paths_in, validate_pasted_paths,
-    validate_project_root_path, validate_settings_change, validate_update_project_args_for_tier,
-    DevelopmentCommand, SessionTier,
+    validate_group_room_folders_for_tier, validate_im_channel_json_for_tier,
+    validate_media_reference_paths_in, validate_pasted_paths, validate_project_root_path,
+    validate_settings_change, validate_update_project_args_for_tier, DevelopmentCommand,
+    SessionTier,
 };
 use kivio_remote::remote_web::server::receipt_unavailable;
 
@@ -2266,10 +2267,88 @@ async fn dispatch_direct_rust_command(
             )
             .await,
         ),
+        "bot_group_room_retry_turn" => ok_result(
+            crate::bots::commands::bot_group_room_retry_turn(
+                app,
+                req_arg(&args, "groupId", "group_id")?,
+                req_arg(&args, "operationId", "operation_id")?,
+            )
+            .await,
+        ),
+        "bot_group_room_reassign_turn" => ok_result(
+            crate::bots::commands::bot_group_room_reassign_turn(
+                app,
+                req_arg(&args, "groupId", "group_id")?,
+                req_arg(&args, "operationId", "operation_id")?,
+                req_arg(&args, "newBotId", "new_bot_id")?,
+            )
+            .await,
+        ),
+        "bot_group_room_archive" => ok_result(
+            crate::bots::commands::bot_group_room_archive(
+                app,
+                req_arg(&args, "groupId", "group_id")?,
+                req_arg(&args, "archived", "archived")?,
+            )
+            .await,
+        ),
+        "bot_group_room_mark_read" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bot_group_room_mark_read(
+                    app,
+                    req_arg(&args, "groupId", "group_id")?,
+                    opt_arg(&args, "sequence", "sequence")?,
+                ))
+            })
+            .await
+        }
+        "bot_group_room_memory_read" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bot_group_room_memory_read(
+                    app,
+                    req_arg(&args, "groupId", "group_id")?,
+                ))
+            })
+            .await
+        }
+        "bot_group_room_memory_write" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bot_group_room_memory_write(
+                    app,
+                    req_arg(&args, "groupId", "group_id")?,
+                    req_arg(&args, "content", "content")?,
+                    opt_arg(&args, "expectedSignature", "expected_signature")?,
+                ))
+            })
+            .await
+        }
+        "bot_group_room_send_from_chat" => ok_result(
+            crate::bots::commands::bot_group_room_send_from_chat(
+                app,
+                req_arg(&args, "groupId", "group_id")?,
+                opt_arg(&args, "threadId", "thread_id")?,
+                req_arg(&args, "sourceConversationId", "source_conversation_id")?,
+                opt_arg(&args, "sourceTitle", "source_title")?,
+                req_arg(&args, "brief", "brief")?,
+                opt_arg(&args, "recipients", "recipients")?,
+                opt_arg(&args, "note", "note")?,
+                opt_arg(&args, "attachmentPaths", "attachment_paths")?,
+            )
+            .await,
+        ),
         "bot_group_thread_create" => ok_result(
             crate::bots::commands::bot_group_thread_create(
                 app,
                 req_arg(&args, "groupId", "group_id")?,
+                opt_arg(&args, "title", "title")?,
+            )
+            .await,
+        ),
+        "bot_group_thread_fork" => ok_result(
+            crate::bots::commands::bot_group_thread_fork(
+                app,
+                req_arg(&args, "groupId", "group_id")?,
+                req_arg(&args, "sourceMessageId", "source_message_id")?,
                 opt_arg(&args, "title", "title")?,
             )
             .await,
@@ -3169,6 +3248,11 @@ fn validate_file_watch(
                     ));
                 }
             }
+            TaskTarget::GroupRoom { .. } => {
+                return Err(ApiError::policy_denied(
+                    "File watch path must be absolute when targeting a Bot Group Room",
+                ));
+            }
         };
         base.join(raw_path)
     };
@@ -3261,6 +3345,64 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value, tier: SessionTier) ->
     if cmd == "chat_create_project" {
         let root = data_root(app)?;
         validate_create_project_args_for_tier(args, tier, &root)?;
+    }
+
+    if cmd == "bot_group_room_create" {
+        if let Some(folders) = args
+            .get("input")
+            .and_then(|v| v.get("folders"))
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+        {
+            let root = data_root(app)?;
+            validate_group_room_folders_for_tier(Some(&folders), None, tier, &root)?;
+        }
+    }
+
+    if cmd == "bot_group_room_update" {
+        if let Some(input_obj) = args.get("input") {
+            if let Some(folders_val) = input_obj.get("folders").filter(|v| !v.is_null()) {
+                let next_folders: Vec<String> = serde_json::from_value(folders_val.clone())
+                    .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid group folders"))?;
+                let group_id = input_obj
+                    .get("groupId")
+                    .or_else(|| input_obj.get("group_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let existing = crate::bots::try_service(app)
+                    .and_then(|b| b.store.get_group_room(group_id).ok())
+                    .map(|r| r.folders);
+                let root = data_root(app)?;
+                validate_group_room_folders_for_tier(
+                    Some(&next_folders),
+                    existing.as_deref(),
+                    tier,
+                    &root,
+                )?;
+            }
+        }
+    }
+
+    if cmd == "bot_group_room_send" {
+        if let Some(paths) = args
+            .get("input")
+            .and_then(|v| {
+                v.get("attachmentPaths")
+                    .or_else(|| v.get("attachment_paths"))
+            })
+            .and_then(Value::as_array)
+        {
+            validate_pasted_paths(paths)?;
+        }
+    }
+
+    if cmd == "bot_group_room_send_from_chat" {
+        if let Some(paths) = args
+            .get("attachmentPaths")
+            .or_else(|| args.get("attachment_paths"))
+            .and_then(Value::as_array)
+        {
+            validate_pasted_paths(paths)?;
+        }
     }
 
     if cmd == "chat_update_conversation" {
@@ -3496,18 +3638,29 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value, tier: SessionTier) ->
     if cmd == "chat_skills_list" || cmd == "chat_skills_read" {
         let root = data_root(app)?;
         let is_registered_bot_home = |raw: &str| -> bool {
-            let Ok(canon) = Path::new(raw).canonicalize() else {
-                return false;
-            };
             let Some(bots) = app.try_state::<crate::bots::Bots>() else {
                 return false;
             };
+            let cleaned = crate::utils::strip_windows_verbatim_prefix(PathBuf::from(raw));
+            let canon = cleaned.canonicalize().ok();
+            let parent_canon = cleaned.parent().and_then(|p| p.canonicalize().ok());
+            let is_skills_leaf = cleaned
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("skills"));
             bots.store
                 .list_bots()
                 .into_iter()
                 .filter_map(|bot| crate::bots::resolve_bot_home(app, &bot.id).ok())
                 .filter_map(|home| home.canonicalize().ok())
-                .any(|home| canon == home)
+                .any(|home| {
+                    if let Some(ref c) = canon {
+                        if *c == home || *c == home.join("skills") {
+                            return true;
+                        }
+                    }
+                    is_skills_leaf && parent_canon.as_ref() == Some(&home)
+                })
         };
         if let Some(project_cwd) =
             opt_arg::<String>(args, "projectCwd", "project_cwd")?.filter(|p| !p.trim().is_empty())

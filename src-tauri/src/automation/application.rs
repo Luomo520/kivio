@@ -625,6 +625,39 @@ async fn run_local_bot_node(
     }
     let bots = crate::bots::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
     let bot_ref = request.bot_id.trim();
+    if let Some((group_id, thread_id)) =
+        kivio_work::scheduled_tasks::types::parse_group_room_target(bot_ref)
+    {
+        let label = request
+            .subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&request.automation_id);
+        let msg = crate::bots::groups::send_automated_trigger(
+            app,
+            group_id,
+            thread_id,
+            "automation",
+            &request.automation_id,
+            label,
+            prompt,
+        )
+        .await?;
+        let receipt_json = serde_json::json!({
+            "kind": "group_room_trigger",
+            "groupId": group_id,
+            "threadId": thread_id,
+            "messageId": msg.id,
+        });
+        return Ok(NodeOutput::with_json(
+            format!(
+                "已向群聊「{group_id}」触发自动化协作（消息 ID: {}）",
+                msg.id
+            ),
+            receipt_json,
+        ));
+    }
     let bot = bots
         .store
         .get_bot(bot_ref)

@@ -34,7 +34,7 @@ status: accepted
 ### 2. 分层信任边界：弱 Cookie 基础会话 vs 全权设备 DPoP 会话
 
 - **弱 Cookie（`session_basic`）与受限会话（`scoped`）**：运行在明文局域网 HTTP 或受限授权下，继续执行原有严格参数守卫——禁止修改项目根目录、改动安全敏感设置（`hooks` / `mcp` / `lsp` / `workingDirectory` / `approvalPolicy`）、编写或测试宿主命令/文件/剪贴板自动化节点、修改定时任务 Shell 预检及改动自托管 IM `serverUrl`，拒绝时返回 `requires_full_device`。
-- **全权设备（`owner_full_device`）**：经由安全上下文（HTTPS / Tailscale HTTPS / `Kivio Link`）完成 ES256 密钥绑定，每笔请求现签 DPoP Proof 且持有 `environment:full` 作用域。在跨档红线内开放上述 5 类宿主机开发与配置能力，使手机/平板/副机桌面端能够完整管理主力机与远程 VPS 宿主。
+- **全权设备（`owner_full_device`）**：完成 ES256 密钥绑定，每笔请求现签 DPoP Proof 且持有 `environment:full` 作用域（HTTPS / 桌面端优先使用原生不可导出 WebCrypto `CryptoKey`；局域网明文 HTTP 浏览器在 `crypto.subtle` 不可用时通过纯 JS P-256/SHA-256 兜底完成相同协议的 ES256 DPoP 配对与 Kivio Link 登录）。在跨档红线内开放上述 5 类宿主机开发与配置能力，使手机/平板/副机桌面端与局域网浏览器能够完整管理主力机与远程 VPS 宿主。
 
 ### 3. 前后端结构化协议契约
 

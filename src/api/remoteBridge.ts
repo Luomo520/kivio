@@ -319,6 +319,7 @@ const READ_ONLY_COMMAND_EXACT = new Set([
   'bot_groups',
   'bot_group_rooms_list',
   'bot_group_room_page',
+  'bot_group_room_memory_read',
   'bot_dm_contacts',
   'bot_dm_receiving_topics',
   'bot_dm_page',

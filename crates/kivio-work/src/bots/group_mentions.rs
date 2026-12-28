@@ -7,18 +7,42 @@ pub use kivio_host_core::shell::{is_bot_group_seat_conversation_id, BOT_GROUP_SE
 pub const BOT_GROUP_ROOM_PREFIX: &str = "bgr_";
 pub const BOT_GROUP_THREAD_PREFIX: &str = "bgt_";
 pub const BOT_GROUP_OP_PREFIX: &str = "bgt_op_";
+pub const BOT_GROUP_REMOTE_MEMBER_PREFIX: &str = "remote:";
 
 /// Maximum consecutive automatic inter-bot hops (`@Name` handoffs or in-group `bot_send` asks)
 /// permitted under a single human post before pausing with a clickable "Continue" fuse card.
 pub const MAX_AUTO_HOPS: u32 = 6;
 
-/// `OrchestrationQueue` limits queued prompts to 16,384 UTF-8 bytes.
-/// Keep assembled group turn prompts safely below that ceiling.
-pub const MAX_GROUP_PROMPT_UTF8_BYTES: usize = 15_600;
-pub const MAX_SINGLE_REPLY_CONTEXT_BYTES: usize = 5_600;
+/// `OrchestrationQueue` allows up to `PEER_SUBMISSION_MAX_BYTES` (96 KiB = 98,304 bytes)
+/// for host-generated peer & group room packets. Keep assembled group turn packets safely below that.
+pub const MAX_GROUP_PROMPT_UTF8_BYTES: usize = 92_000;
+pub const MAX_QUOTED_HISTORY_BYTES: usize = 48_000;
+pub const MAX_SINGLE_REPLY_CONTEXT_BYTES: usize = 12_000;
+/// Trigger background Rolling Summary when un-summarized room delta exceeds 75% of history budget.
+pub const ROLLING_SUMMARY_TRIGGER_BYTES: usize = (MAX_QUOTED_HISTORY_BYTES * 3) / 4;
 
 pub fn is_bot_group_operation_id(id: &str) -> bool {
     id.trim().starts_with(BOT_GROUP_OP_PREFIX)
+}
+
+pub fn format_remote_member_key(environment_id: &str, bot_id: &str) -> String {
+    format!(
+        "{BOT_GROUP_REMOTE_MEMBER_PREFIX}{}:{}",
+        environment_id.trim(),
+        bot_id.trim()
+    )
+}
+
+pub fn parse_remote_member_key(key: &str) -> Option<(&str, &str)> {
+    let rest = key.trim().strip_prefix(BOT_GROUP_REMOTE_MEMBER_PREFIX)?;
+    let (env_id, bot_id) = rest.split_once(':')?;
+    let env_id = env_id.trim();
+    let bot_id = bot_id.trim();
+    (!env_id.is_empty() && !bot_id.is_empty()).then_some((env_id, bot_id))
+}
+
+pub fn is_remote_member_key(id: &str) -> bool {
+    parse_remote_member_key(id).is_some()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -518,10 +542,78 @@ fn detect_compact_command(
     ))
 }
 
+/// Strips model internal reasoning tags and tool chatter from reply prose before placing it into
+/// `<quoted_room_history>`, ensuring teammates only see clean final conclusions.
+pub fn strip_reasoning_and_tool_chatter(text: &str) -> String {
+    let mut current = text.to_string();
+    for (open, close) in [
+        ("<think>", "</think>"),
+        ("<thinking>", "</thinking>"),
+        ("<reasoning>", "</reasoning>"),
+        ("<tool_call>", "</tool_call>"),
+        ("<tool_result>", "</tool_result>"),
+    ] {
+        loop {
+            let lower = current.to_ascii_lowercase();
+            let Some(start) = lower.find(open) else {
+                break;
+            };
+            let after_open = start + open.len();
+            let end = lower[after_open..]
+                .find(close)
+                .map(|rel| after_open + rel + close.len())
+                .unwrap_or(current.len());
+            current.replace_range(start..end, "");
+        }
+    }
+    current.trim().to_string()
+}
+
+/// Returns true when `text` still contains meaningful non-mention content after removing all
+/// recognized `@Member` / `@everyone` mention spans and punctuation separators.
+pub fn has_non_mention_body(text: &str, mentions: &[ParsedGroupMention]) -> bool {
+    let mut remaining = text.as_bytes().to_vec();
+    for m in mentions {
+        if matches!(m.kind, MentionMatch::Member(_) | MentionMatch::Everyone) {
+            blank_range(&mut remaining, m.byte_start, m.byte_end);
+        }
+    }
+    let stripped = String::from_utf8(remaining).unwrap_or_default();
+    !stripped
+        .trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | ':'
+                        | ';'
+                        | '!'
+                        | '?'
+                        | '.'
+                        | '\u{FF0C}'
+                        | '\u{3001}'
+                        | '\u{3002}'
+                        | '\u{FF1A}'
+                        | '\u{FF1B}'
+                        | '\u{FF01}'
+                        | '\u{FF1F}'
+                )
+        })
+        .is_empty()
+}
+
 pub fn resolve_owner_post_reach(
     text: &str,
     members: &[NamedMember],
     reply_mode: &BotGroupReplyMode,
+) -> Result<OwnerPostReach, String> {
+    resolve_owner_post_reach_checked(text, members, reply_mode, false)
+}
+
+pub fn resolve_owner_post_reach_checked(
+    text: &str,
+    members: &[NamedMember],
+    reply_mode: &BotGroupReplyMode,
+    has_attachments: bool,
 ) -> Result<OwnerPostReach, String> {
     if members.is_empty() {
         return Err("当前群聊还没有任何在席成员".into());
@@ -568,6 +660,9 @@ pub fn resolve_owner_post_reach(
     }
 
     if !targets.is_empty() {
+        if compact.is_none() && !has_attachments && !has_non_mention_body(text, &all_mentions) {
+            return Err("请在 @点名 后输入具体的任务或消息正文（或使用 /compact）".into());
+        }
         return Ok(OwnerPostReach {
             target_bot_ids: targets,
             addressed_explicitly: true,

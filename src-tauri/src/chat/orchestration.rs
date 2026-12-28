@@ -364,12 +364,31 @@ pub(crate) async fn enqueue_peer_bot_message(
     text: &str,
     message_id: &str,
 ) -> Result<String, String> {
+    enqueue_peer_bot_message_with_inputs(
+        app,
+        bot_id,
+        conversation_id,
+        text,
+        message_id,
+        Default::default(),
+    )
+    .await
+}
+
+pub(crate) async fn enqueue_peer_bot_message_with_inputs(
+    app: &AppHandle,
+    bot_id: Option<&str>,
+    conversation_id: &str,
+    text: &str,
+    message_id: &str,
+    inputs: DeliveryInputs,
+) -> Result<String, String> {
     let request = format!("{BOT_PEER_REQUEST_PREFIX}{message_id}");
     let grant = match bot_id {
         Some(bot_id) => format!("bot:{bot_id}"),
         None => format!("bot_reply:{conversation_id}"),
     };
-    enqueue_bot_message(app, conversation_id, text, &request, grant).await
+    enqueue_bot_message_with_inputs(app, conversation_id, text, &request, grant, inputs).await
 }
 
 async fn enqueue_bot_message(
@@ -378,6 +397,25 @@ async fn enqueue_bot_message(
     text: &str,
     request: &str,
     grant: String,
+) -> Result<String, String> {
+    enqueue_bot_message_with_inputs(
+        app,
+        conversation_id,
+        text,
+        request,
+        grant,
+        Default::default(),
+    )
+    .await
+}
+
+async fn enqueue_bot_message_with_inputs(
+    app: &AppHandle,
+    conversation_id: &str,
+    text: &str,
+    request: &str,
+    grant: String,
+    inputs: DeliveryInputs,
 ) -> Result<String, String> {
     let target = load_conversation(app, conversation_id)?;
     if target.archived {
@@ -400,7 +438,7 @@ async fn enqueue_bot_message(
         false,
         None,
         None,
-        Default::default(),
+        inputs,
     )?;
     queue.start_worker(app, conversation_id);
     Ok(queued.id)

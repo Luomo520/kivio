@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../../api/tauri'
 import type { BotGroupRoom, BotGroupTranscriptPage, BotSummary } from '../../../api/botContracts'
@@ -19,17 +19,37 @@ vi.mock('../../../api/tauri', () => ({
     botGroupRoomSend: vi.fn(),
     botGroupRoomStop: vi.fn(),
     botGroupRoomContinue: vi.fn(async () => {}),
+    botGroupRoomRetryTurn: vi.fn(),
+    botGroupRoomReassignTurn: vi.fn(),
+    botGroupRoomArchive: vi.fn(),
+    botGroupRoomMarkRead: vi.fn(async () => ROOM),
+    botGroupRoomMemoryRead: vi.fn(async () => ({
+      content: '# Group Memory\n- Use SQLite WAL',
+      signature: 'sig_1',
+      lineCount: 2,
+    })),
+    botGroupRoomMemoryWrite: vi.fn(async (_groupId: string, content: string) => ({
+      content,
+      signature: 'sig_2',
+      lineCount: content.split('\n').length,
+    })),
     botGroupRoomUpdate: vi.fn(),
     botGroupRoomCreate: vi.fn(),
     botGroupRoomDelete: vi.fn(),
     botGroupRoomsReorder: vi.fn(),
     botGroupThreadCreate: vi.fn(),
+    botGroupThreadFork: vi.fn(),
     botGroupThreadRename: vi.fn(),
     botGroupThreadDelete: vi.fn(),
+    botGroupRoomSendFromChat: vi.fn(),
+    automationPeerBots: vi.fn(async () => ({ environments: [] })),
+    scheduledTasksSnapshot: vi.fn(async () => ({ tasks: [], liveRuns: [] })),
+    scheduledTaskSave: vi.fn(),
     onBotGroupRoomChanged: vi.fn(async () => () => {}),
     onBotsChanged: vi.fn(async () => () => {}),
     botsGetSnapshot: vi.fn(async () => ({ bots: [], groupRooms: [] })),
     botsOpenHomeChat: vi.fn(),
+    botsUpdate: vi.fn(),
     chatConfirmToolCall: vi.fn(async () => {}),
     chatRespondSessionConsent: vi.fn(async () => {}),
     htmlRenderUrl: vi.fn((convId: string, attachmentId: string) => `https://preview.local/${convId}/${attachmentId}`),
@@ -231,6 +251,7 @@ describe('BotGroupRoomView', () => {
     window.location.hash = '#chat/groups/bgr_room1'
     setBotsSnapshotLocal({ bots: BOTS, groupRooms: [ROOM] })
     vi.mocked(api.botGroupRoomPage).mockResolvedValue(PAGE)
+    vi.mocked(api.botGroupRoomMarkRead).mockResolvedValue(ROOM)
     vi.mocked(chatApi.getConversation).mockResolvedValue({
       id: 'conv_bgs_a',
       messages: [],
@@ -501,5 +522,248 @@ describe('BotGroupRoomView', () => {
     const badges = container.querySelectorAll('.kv-group-inline-mention')
     expect(badges).toHaveLength(1)
     expect(badges[0].textContent).toBe('@方团')
+  })
+
+  it('portals single-row chrome into titlebarHost with zero pane header and inline thread breadcrumb', async () => {
+    const titlebarHost = document.createElement('div')
+    document.body.appendChild(titlebarHost)
+    window.location.hash = '#chat/groups/bgr_room1/bgt_sub1'
+
+    try {
+      const { container } = render(
+        <BotGroupRoomView
+          lang="zh"
+          sidebarCollapsed={false}
+          onExpandSidebar={vi.fn()}
+          onNewConversation={vi.fn()}
+          onSelectConversation={vi.fn()}
+          titlebarHost={titlebarHost}
+        />,
+      )
+
+      await screen.findByText('大家一起评估一下新的群聊存储结构')
+      expect(container.querySelector('header')).toBeNull()
+      expect(titlebarHost.querySelector('[data-group-titlebar-pill]')?.textContent).toContain('架构与审查群')
+      expect(titlebarHost.querySelector('[data-group-thread-breadcrumb]')?.textContent).toContain('性能优化专题')
+    } finally {
+      titlebarHost.remove()
+    }
+  })
+
+  it('renders failed turn Retry/Reassign card, waiting_peer status, taskWaits bar, and blocks bare @mention sends', async () => {
+    const failedMsg = {
+      ...PAGE.messages[0],
+      id: 'bgm_fail_case',
+      turns: [
+        {
+          operationId: 'bgt_op_fail',
+          messageId: 'bgm_fail_case',
+          botId: 'bot_a',
+          botName: '墨墨',
+          avatar: { kind: 'mascot' as const, id: 'seahorse' },
+          color: '#1d6bf0',
+          conversationId: 'conv_bgs_a',
+          status: 'failed' as const,
+          error: 'API 区域受限 (400)',
+          errorCode: 'FAILED_PRECONDITION',
+          subagentIds: ['conv_sub_123456'],
+          quiet: false,
+          createdAt: 2000,
+          completedAt: 2100,
+        },
+        {
+          operationId: 'bgt_op_wait_peer',
+          messageId: 'bgm_fail_case',
+          botId: 'bot_b',
+          botName: '方团',
+          avatar: { kind: 'mascot' as const, id: 'owl' },
+          color: '#6d48e5',
+          conversationId: 'conv_bgs_b',
+          status: 'waiting_peer' as const,
+          waitingForOperationIds: ['bgt_op_fail'],
+          quiet: false,
+          createdAt: 2000,
+        },
+      ],
+    }
+
+    vi.mocked(api.botGroupRoomPage).mockResolvedValue({
+      room: ROOM,
+      hasEarlier: false,
+      messages: [failedMsg],
+      taskWaits: [
+        {
+          operationId: 'bgt_op_wait_peer',
+          botId: 'bot_b',
+          botName: '方团',
+          conversationId: 'conv_bgs_b',
+          reason: 'busy_other_thread',
+          detail: '正在另一话题执行任务',
+        },
+      ],
+    })
+    vi.mocked(api.botGroupRoomRetryTurn).mockResolvedValue(failedMsg)
+    vi.mocked(api.botGroupRoomReassignTurn).mockResolvedValue(failedMsg)
+
+    const { container } = render(
+      <BotGroupRoomView
+        lang="zh"
+        sidebarCollapsed={false}
+        onExpandSidebar={vi.fn()}
+        onNewConversation={vi.fn()}
+        onSelectConversation={vi.fn()}
+      />,
+    )
+
+    expect(await screen.findByText('API 区域受限 (400)')).toBeInTheDocument()
+    // Error code is kept in tooltip rather than raw inline chip noise
+    expect(screen.queryByText('FAILED_PRECONDITION')).not.toBeInTheDocument()
+    expect(screen.getByText('API 区域受限 (400)').closest('[title]')).toHaveAttribute(
+      'title',
+      '错误码: FAILED_PRECONDITION',
+    )
+    expect(screen.getByText('正在另一话题执行任务')).toBeInTheDocument()
+    expect(screen.getByText(/等待队友子任务回传/)).toBeInTheDocument()
+
+    // Retry button calls botGroupRoomRetryTurn
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    await waitFor(() => {
+      expect(api.botGroupRoomRetryTurn).toHaveBeenCalledWith('bgr_room1', 'bgt_op_fail')
+    })
+
+    // Reassign dropdown opens with candidate soulSummary, closes on Escape, and calls botGroupRoomReassignTurn
+    fireEvent.click(screen.getByRole('button', { name: '改派其他成员' }))
+    const reassignMenu = screen.getByRole('menu')
+    expect(within(reassignMenu).getByText('代码审查')).toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '改派其他成员' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /方团/ }))
+    await waitFor(() => {
+      expect(api.botGroupRoomReassignTurn).toHaveBeenCalledWith('bgr_room1', 'bgt_op_fail', 'bot_b')
+    })
+
+    // Bare @mention is blocked from sending (even on Enter)
+    const textarea = screen.getByPlaceholderText(/在「架构与审查群」发消息/)
+    fireEvent.change(textarea, { target: { value: '@方团' } })
+    expect(screen.getByText(/避免发送纯 @点名/)).toBeInTheDocument()
+    expect(container.querySelector('button[aria-label="发送"]')).toBeDisabled()
+    fireEvent.keyDown(textarea, { key: 'Enter' })
+    expect(api.botGroupRoomSend).not.toHaveBeenCalled()
+  })
+
+  it('opens the right group side panel, portals tabs into dockToolbarHost, and loads/saves GROUP_MEMORY.md', async () => {
+    const dockToolbarHost = document.createElement('div')
+    document.body.appendChild(dockToolbarHost)
+    try {
+      render(
+        <BotGroupRoomView
+          lang="zh"
+          sidebarCollapsed={false}
+          onExpandSidebar={vi.fn()}
+          onNewConversation={vi.fn()}
+          onSelectConversation={vi.fn()}
+          dockToolbarHost={dockToolbarHost}
+          inspectorOpen
+        />,
+      )
+
+      await screen.findByText('大家一起评估一下新的群聊存储结构')
+      // Switch to Memory & Schedules tab (rendered inside dockToolbarHost portal on Windows/Linux)
+      fireEvent.click(screen.getByRole('button', { name: '记忆' }))
+      const memTextarea = await screen.findByLabelText('GROUP_MEMORY.md')
+      await waitFor(() => {
+        expect((memTextarea as HTMLTextAreaElement).value).toContain('Use SQLite WAL')
+      })
+
+      fireEvent.change(memTextarea, { target: { value: '# Group Memory\n- Updated rule' } })
+      expect(screen.getByText('有未保存修改')).toBeInTheDocument()
+      fireEvent.keyDown(memTextarea, { key: 's', ctrlKey: true })
+      await waitFor(() => {
+        expect(api.botGroupRoomMemoryWrite).toHaveBeenCalledWith(
+          'bgr_room1',
+          '# Group Memory\n- Updated rule',
+          'sig_1',
+        )
+      })
+      expect(await screen.findByText('已保存')).toBeInTheDocument()
+    } finally {
+      dockToolbarHost.remove()
+    }
+  })
+
+  it('replaces composer with archived banner + Restore CTA when room is archived', async () => {
+    const archivedRoom: BotGroupRoom = { ...ROOM, archived: true }
+    setBotsSnapshotLocal({ bots: BOTS, groupRooms: [archivedRoom] })
+    vi.mocked(api.botGroupRoomPage).mockResolvedValue({
+      room: archivedRoom,
+      hasEarlier: false,
+      messages: PAGE.messages,
+    })
+    vi.mocked(api.botGroupRoomMarkRead).mockResolvedValue(archivedRoom)
+    vi.mocked(api.botGroupRoomArchive).mockResolvedValue({ ...ROOM, archived: false })
+
+    const { container } = render(
+      <BotGroupRoomView
+        lang="zh"
+        sidebarCollapsed={false}
+        onExpandSidebar={vi.fn()}
+        onNewConversation={vi.fn()}
+        onSelectConversation={vi.fn()}
+      />,
+    )
+
+    expect(await screen.findByText('该群聊已归档')).toBeInTheDocument()
+    expect(container.querySelector('.kv-group-composer-textarea')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '恢复群聊' }))
+    await waitFor(() => {
+      expect(api.botGroupRoomArchive).toHaveBeenCalledWith('bgr_room1', false)
+    })
+  })
+
+  it('renders dedicated fork anchor label and active sub-thread title in composer placeholder', async () => {
+    window.location.hash = '#chat/groups/bgr_room1/bgt_sub1'
+    vi.mocked(api.botGroupRoomPage).mockResolvedValue({
+      room: ROOM,
+      hasEarlier: false,
+      messages: [
+        {
+          sequence: 1,
+          id: 'bgm_fork_anchor',
+          groupId: 'bgr_room1',
+          threadId: 'bgt_sub1',
+          author: { kind: 'owner' },
+          kind: {
+            type: 'cross_chat_brief',
+            source_conversation_id: 'bgm_1',
+            source_title: '分叉源消息',
+            note: true,
+          },
+          text: '分叉上下文锚点：\n原消息：需要深入分析鉴权竞态条件',
+          rootRequestId: 'bgm_fork_anchor',
+          rootSequence: 1,
+          hop: 0,
+          createdAt: 2500,
+          turns: [],
+        },
+      ],
+    })
+
+    render(
+      <BotGroupRoomView
+        lang="zh"
+        sidebarCollapsed={false}
+        onExpandSidebar={vi.fn()}
+        onNewConversation={vi.fn()}
+        onSelectConversation={vi.fn()}
+      />,
+    )
+
+    expect(await screen.findByText('从主群消息分叉')).toBeInTheDocument()
+    expect(screen.queryByText('简报备注')).not.toBeInTheDocument()
+    expect(screen.getByText('需要深入分析鉴权竞态条件')).toBeInTheDocument()
+    expect(screen.getByPlaceholderText(/在「性能优化专题」发消息/)).toBeInTheDocument()
   })
 })

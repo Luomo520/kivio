@@ -8,10 +8,12 @@ import type { ForkConversationOptions } from './api'
 import { ForkMessageButton } from './ForkMessageButton'
 import { formatAssistantMessageTime } from './messageFormat'
 import { ReplyWithModelButton } from './ReplyWithModelButton'
+import { SendToGroupButton } from './bots/group/SendToGroupButton'
 import type { MessageUsage, ModelRef } from './types'
 
 interface AssistantMessageMetaProps {
   readOnly?: boolean
+  conversationId?: string | null
   content: string
   reasoning?: string
   timestamp: number
@@ -45,6 +47,7 @@ function realUsageTokens(usage?: MessageUsage | null): { total: number; label: s
 
 export const AssistantMessageMeta = memo(function AssistantMessageMeta({
   readOnly = false,
+  conversationId,
   content,
   reasoning,
   timestamp,
@@ -142,7 +145,8 @@ export const AssistantMessageMeta = memo(function AssistantMessageMeta({
             onSelect={onReplyWithModel}
           />
         )}
-        <ForkMessageButton onFork={onFork} /></>}
+        <ForkMessageButton onFork={onFork} />
+        <SendToGroupButton conversationId={conversationId} content={content} /></>}
       </div>
 
       {speed != null && (

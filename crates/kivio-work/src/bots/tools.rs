@@ -13,17 +13,52 @@ use super::types::BotSummary;
 pub const BOT_ITEMS_TOOL: &str = "bot_items";
 pub const BOT_MEMORY_FORGET_TOOL: &str = "bot_memory_forget";
 pub const BOT_SEND_TOOL: &str = "bot_send";
+pub const BOT_GROUP_HISTORY_TOOL: &str = "bot_group_history";
 
 pub const BOT_ITEMS_DESCRIPTION: &str = "管理当前数字员工的事项看板（Items）：list 查看开放或全部事项；get 读取单条 #number 详情与事件历史；save 新建或更新事项（planned / working / waiting / needs_you / done / canceled，设为 needs_you 时附带结构化问题与选项请主人拍板）；comment 添加进展备注；link 绑定或解绑子代理任务(delegation)、定时任务(schedule)、自动化工作流(automation)、链接(url)或本地文件(file)。";
 pub const BOT_MEMORY_FORGET_DESCRIPTION: &str = "显式移除家目录 MEMORY.md 中已过时或被新事实替代的旧记录（同时授权本轮移除，避免回合末防误删守卫将其自动放回）。传入要移除的原句片段数组 facts。";
-pub const BOT_SEND_LOCAL_DESCRIPTION: &str = "管理与协作本机数字员工（Bots）。templates 查看内置模板；create 新建持久数字员工（可传入 task 或 body 跳过破冰直接派活开干，默认跟随全局聊天默认大脑，也可指定 agent/model）；list 查看本机名录；chats 查询可用话题；items 查看对方事项；send 向已有本机 Bot 发信（默认主对话，可指定已有话题、事项或新建话题；status 只写事项备注）；reply 统一使用 reply_to（消息/请求 ID）、body 与可选 kind（默认 answer/completed）回复本机私聊或工作会话咨询。每次发信使用独立 operation_key，重试复用原键。";
-pub const BOT_SEND_DESCRIPTION: &str = "管理与协作数字员工（Bots）。templates 查看内置模板；create 新建持久数字员工（可传入 task 或 body 跳过破冰直接派活开干，默认跟随全局聊天默认大脑，也可指定 agent/model）；list 查看本机名录和已授权的跨设备连接（linkedEnvironments）。给本机 Bot 发信时切勿传入 environment_id；仅跨设备时先带 linkedEnvironments 中的 environment_id 执行 list，再用同一 environment_id 和目标 Bot ID 执行 send，答复自动唤醒发起话题，无需用户中转；chats 查询可用话题；items 查看对方事项；send 向已有 Bot 发信（默认主对话，可指定已有话题、事项或新建话题；status 只写事项备注）；reply 统一使用 reply_to（消息/请求 ID）、body 与可选 kind（默认 answer/completed）回复私聊或工作会话咨询。每次发信使用独立 operation_key，重试复用原键。";
+pub const BOT_GROUP_HISTORY_DESCRIPTION: &str = "在 Bot 群聊席位中按需分页检索本群更早的聊天记录、关键词搜索历史，或按 message_id + offset 分段读取被裁剪的超长消息全文。只读工具，仅限当前群聊席位调用。";
+pub const BOT_SEND_LOCAL_DESCRIPTION: &str = "管理与协作本机数字员工（Bots）与 Bot 群聊房间。templates 查看内置模板；create 新建持久数字员工；list 查看本机名录；list_groups 查看可用群聊及成员职责；send_to_group 从普通对话或单聊向群聊派活（传 note=true 仅发简报不唤醒，否则群完结后自动回传结论）；chats 查询可用话题；items 查看对方事项；send 向已有本机 Bot 发信；reply 回复私聊或工作会话咨询；群聊席位内还支持 assign（派发同群子任务并挂起等待汇总）、transfer（移交主责给同群队友）与 remember（写入本群共享 GROUP_MEMORY.md）。每次发信使用独立 operation_key，重试复用原键。";
+pub const BOT_SEND_DESCRIPTION: &str = "管理与协作数字员工（Bots）与 Bot 群聊房间。templates 查看内置模板；create 新建持久数字员工；list 查看本机名录和已授权的跨设备连接（linkedEnvironments）；list_groups 查看可用群聊及成员职责；send_to_group 从普通对话或单聊向群聊派活（传 note=true 仅发简报不唤醒，否则群完结后自动回传结论）；chats 查询可用话题；items 查看对方事项；send 向已有 Bot 发信；reply 回复私聊或工作会话咨询；群聊席位内还支持 assign（派发同群子任务并挂起等待汇总）、transfer（移交主责给同群队友）与 remember（写入本群共享 GROUP_MEMORY.md）。给本机 Bot 发信时切勿传入 environment_id；每次发信使用独立 operation_key，重试复用原键。";
 
 pub fn is_bot_tool_name(name: &str) -> bool {
     matches!(
         name,
-        BOT_ITEMS_TOOL | BOT_MEMORY_FORGET_TOOL | BOT_SEND_TOOL
+        BOT_ITEMS_TOOL | BOT_MEMORY_FORGET_TOOL | BOT_SEND_TOOL | BOT_GROUP_HISTORY_TOOL
     )
+}
+
+pub fn bot_group_history_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "before_sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "可选：返回 sequence 小于该值的更早消息，用于向上翻页。"
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 50,
+                "description": "可选：返回条数上限，默认 20，最大 50。"
+            },
+            "query": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "可选：在当前群/子话题历史消息与成员回复中按关键词过滤。"
+            },
+            "message_id": {
+                "type": "string",
+                "description": "可选：读取指定单条消息（及其成员完整回复）的原文，支持配合 offset 分段读取。"
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "可选：配合 message_id 使用的字符偏移量，每次最多返回 12,000 字符。"
+            }
+        }
+    })
 }
 
 pub fn bot_items_input_schema() -> Value {
@@ -129,7 +164,39 @@ pub fn bot_send_input_schema_with_remote(include_remote: bool) -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["list", "templates", "create", "items", "chats", "send", "reply"]
+                "enum": ["list", "templates", "create", "items", "chats", "send", "reply", "list_groups", "send_to_group", "assign", "transfer", "remember"]
+            },
+            "group_id": {
+                "type": "string",
+                "description": "action=send_to_group 时必填：目标 Bot 群聊 ID（可通过 list_groups 获取）。"
+            },
+            "thread_id": {
+                "type": "string",
+                "description": "action=send_to_group 时可选：目标群子话题 ID。"
+            },
+            "brief": {
+                "type": "string",
+                "maxLength": 12000,
+                "description": "action=send_to_group 时必填（也可传 body）：发往群聊的任务说明或简报正文。"
+            },
+            "recipients": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "action=send_to_group 时可选：指定唤醒的群内成员名称或 ID 列表。"
+            },
+            "note": {
+                "type": "boolean",
+                "description": "action=send_to_group 时可选：设为 true 时仅写入群时间线作为静默简报，不唤醒成员。"
+            },
+            "fact": {
+                "type": "string",
+                "maxLength": 2000,
+                "description": "群聊席位内 action=remember 时必填（也可传 body）：要沉淀到本群共享 GROUP_MEMORY.md 的一条决策或共识。"
+            },
+            "attachments": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "action=send_to_group 时可选：随消息附带的本机文件路径列表。"
             },
             "name": {
                 "type": "string",
@@ -298,7 +365,11 @@ pub fn is_read_only_bot_tool_call(name: &str, arguments: &Value) -> bool {
         .unwrap_or_default();
     match name {
         BOT_ITEMS_TOOL => matches!(action, "list" | "get"),
-        BOT_SEND_TOOL => matches!(action, "list" | "templates" | "items" | "chats"),
+        BOT_SEND_TOOL => matches!(
+            action,
+            "list" | "templates" | "items" | "chats" | "list_groups"
+        ),
+        BOT_GROUP_HISTORY_TOOL => true,
         _ => false,
     }
 }
@@ -368,6 +439,20 @@ pub struct BotSendCallArgs {
     #[serde(default)]
     pub kind: Option<String>,
     pub operation_key: Option<String>,
+    #[serde(default, alias = "groupId")]
+    pub group_id: Option<String>,
+    #[serde(default, alias = "threadId")]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub brief: Option<String>,
+    #[serde(default)]
+    pub recipients: Option<Vec<String>>,
+    #[serde(default)]
+    pub note: Option<bool>,
+    #[serde(default)]
+    pub fact: Option<String>,
+    #[serde(default)]
+    pub attachments: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

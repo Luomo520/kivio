@@ -75,7 +75,7 @@ function delay(ms: number, signal: AbortSignal) {
 function validRelayUrl(value: string) {
   try {
     const url = new URL(value)
-    return (url.protocol === 'https:' || (url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)))
+    return (url.protocol === 'https:' || url.protocol === 'http:')
       && !url.username && !url.password && !url.search && !url.hash
   } catch {
     return false
@@ -103,14 +103,13 @@ export function KivioLinkSignIn({
   const [working, setWorking] = useState(false)
   const request = useRef<AbortController | null>(null)
   const isDesktop = safeIsTauriRuntime()
-  const secure = isDesktop || (window.isSecureContext !== false && Boolean(globalThis.crypto?.subtle))
   const valid = validRelayUrl(relayUrl)
   const status = discovery?.relayUrl === relayUrl ? discovery.status : undefined
   const busy = disabled || working || !valid
 
   useEffect(() => {
     setDiscovery(undefined)
-    if (!secure || !valid) return
+    if (!valid) return
     const controller = new AbortController()
     void kivioLinkCloudApi.status(relayUrl, controller.signal).then((next) => {
       if (!controller.signal.aborted) setDiscovery({ relayUrl, status: next })
@@ -118,15 +117,9 @@ export function KivioLinkSignIn({
       if (!controller.signal.aborted) setDiscovery(undefined)
     })
     return () => controller.abort()
-  }, [secure, valid, relayUrl])
+  }, [valid, relayUrl])
 
   useEffect(() => () => request.current?.abort(), [])
-
-  if (!secure) {
-    return <p role="alert">{zh
-      ? '请用 HTTPS 打开 Kivio，再登录 Kivio Link。'
-      : 'Open Kivio over HTTPS to sign in to Kivio Link.'}</p>
-  }
 
   function report(message: string) {
     if (onSignedIn) setError(message)
@@ -270,7 +263,7 @@ export function KivioLinkSignIn({
   const googleEnabled = enabled('google')
   const githubEnabled = enabled('github')
   const providerAvailabilityNotice = !valid
-    ? (zh ? '请填写有效的 HTTPS 服务地址。' : 'Enter a valid HTTPS server URL.')
+    ? (zh ? '请填写有效的 HTTP 或 HTTPS 服务地址。' : 'Enter a valid HTTP or HTTPS server URL.')
     : !googleEnabled && !githubEnabled
       ? (zh ? '当前服务暂未启用 Google 与 GitHub 登录。' : 'Google and GitHub sign-in are unavailable on this server.')
       : !googleEnabled || !githubEnabled

@@ -652,7 +652,15 @@ pub const COMMAND_POLICIES: &[CommandPolicy] = &[
     session_basic("bot_group_room_send", false),
     session_basic("bot_group_room_stop", false),
     session_basic("bot_group_room_continue", false),
+    session_basic("bot_group_room_retry_turn", false),
+    session_basic("bot_group_room_reassign_turn", false),
+    session_basic("bot_group_room_archive", false),
+    session_basic("bot_group_room_mark_read", false),
+    session_basic("bot_group_room_memory_read", true),
+    session_basic("bot_group_room_memory_write", false),
+    session_basic("bot_group_room_send_from_chat", false),
     session_basic("bot_group_thread_create", false),
+    session_basic("bot_group_thread_fork", false),
     session_basic("bot_group_thread_rename", false),
     session_basic("bot_group_thread_delete", false),
     session_basic("bot_dm_contacts", true),
@@ -1098,8 +1106,12 @@ pub fn allowed_asset(relative: &Path) -> bool {
     match parts[0].as_str() {
         "assets" | "conversations" | "media-station" | "media_station" | "artifacts"
         | "lens-history" | "notes" => true,
-        // Under bots/<slug>/..., expose only user-uploaded inbox and reference files.
-        "bots" => parts.len() >= 4 && matches!(parts[2].as_str(), "inbox" | "references"),
+        // Under bots/<slug>/..., expose only user-uploaded inbox and reference files,
+        // and under bots/groups/<groupId>/attachments/... expose shared group attachments.
+        "bots" => {
+            (parts.len() >= 4 && matches!(parts[2].as_str(), "inbox" | "references"))
+                || (parts.len() >= 5 && parts[1] == "groups" && parts[3] == "attachments")
+        }
         _ => false,
     }
 }
@@ -1315,6 +1327,64 @@ pub fn validate_project_root_path(root_path: &Path, data_root: &Path) -> ApiResu
         return Err(ApiError::policy_denied(
             "Project root path cannot reside inside or enclose Kivio's application data directory",
         ));
+    }
+    Ok(())
+}
+
+/// Returns true if `path` is a filesystem root (e.g. `/`, `C:\`, `\\server\share\`).
+pub fn is_filesystem_root_path(path: &Path) -> bool {
+    path.parent().is_none()
+}
+
+/// Validates a Bot Group Room authorized folder path: enforces all `validate_project_root_path`
+/// constraints (absolute, no `..`, no verbatim/device prefix, no `app_data_dir()` inside/enclosing)
+/// AND rejects filesystem disk roots.
+pub fn validate_group_folder_path(folder_path: &Path, data_root: &Path) -> ApiResult<()> {
+    validate_project_root_path(folder_path, data_root)?;
+    let resolved = resolve_boundary_path(folder_path)?;
+    if is_filesystem_root_path(folder_path) || is_filesystem_root_path(&resolved) {
+        return Err(ApiError::policy_denied(
+            "Group folder path cannot be a filesystem disk root",
+        ));
+    }
+    Ok(())
+}
+
+/// Tier-aware guard for `bot_group_room_create` and `bot_group_room_update` `folders` mutations.
+///
+/// - `SessionBasic` / `Scoped`: mutating `folders` returns structured 403 `requires_full_device`.
+/// - `OwnerFullDevice` / `LocalAdmin`: validates every folder path against `app_data_dir()` and
+///   filesystem disk roots (`policy_denied` on violation).
+pub fn validate_group_room_folders_for_tier(
+    submitted_folders: Option<&[String]>,
+    existing_folders: Option<&[String]>,
+    tier: SessionTier,
+    data_root: &Path,
+) -> ApiResult<()> {
+    let Some(next) = submitted_folders else {
+        return Ok(());
+    };
+    let normalized_next: Vec<&str> = next
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let normalized_existing: Vec<&str> = existing_folders
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if normalized_next == normalized_existing {
+        return Ok(());
+    }
+    if !tier.is_full_device_or_admin() {
+        return Err(ApiError::requires_full_device(
+            "Modifying group authorized folders requires a verified full-device session",
+        ));
+    }
+    for folder in normalized_next {
+        validate_group_folder_path(Path::new(folder), data_root)?;
     }
     Ok(())
 }
@@ -2792,5 +2862,81 @@ mod tests {
                 "case-swapped drive letter inside data_root must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn group_room_folder_policy_enforces_owner_full_device_and_rejects_app_data_and_disk_root() {
+        let base = tempfile::tempdir().unwrap();
+        let data_root = base.path().join("app-data");
+        let allowed_dir = base.path().join("workspace-repo");
+        std::fs::create_dir_all(&data_root).unwrap();
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        let allowed = vec![allowed_dir.to_string_lossy().into_owned()];
+
+        // 1. SessionBasic cannot mutate folders -> RequiresFullDevice
+        let err_basic = validate_group_room_folders_for_tier(
+            Some(&allowed),
+            None,
+            SessionTier::SessionBasic,
+            &data_root,
+        )
+        .unwrap_err();
+        assert_eq!(err_basic.code, Some(PolicyErrorCode::RequiresFullDevice));
+
+        // Unchanged folders in SessionBasic is allowed
+        assert!(validate_group_room_folders_for_tier(
+            Some(&allowed),
+            Some(&allowed),
+            SessionTier::SessionBasic,
+            &data_root,
+        )
+        .is_ok());
+
+        // 2. OwnerFullDevice allows valid folder outside app_data_dir
+        assert!(validate_group_room_folders_for_tier(
+            Some(&allowed),
+            None,
+            SessionTier::OwnerFullDevice,
+            &data_root,
+        )
+        .is_ok());
+
+        // 3. app_data_dir and disk root are ALWAYS rejected with PolicyDenied even for OwnerFullDevice
+        let inside_data = vec![data_root.join("bots").to_string_lossy().into_owned()];
+        assert_eq!(
+            validate_group_room_folders_for_tier(
+                Some(&inside_data),
+                None,
+                SessionTier::OwnerFullDevice,
+                &data_root,
+            )
+            .unwrap_err()
+            .code,
+            Some(PolicyErrorCode::PolicyDenied)
+        );
+
+        #[cfg(windows)]
+        let disk_root = vec![r"C:\".to_string()];
+        #[cfg(not(windows))]
+        let disk_root = vec!["/".to_string()];
+        assert_eq!(
+            validate_group_room_folders_for_tier(
+                Some(&disk_root),
+                None,
+                SessionTier::OwnerFullDevice,
+                &data_root,
+            )
+            .unwrap_err()
+            .code,
+            Some(PolicyErrorCode::PolicyDenied)
+        );
+
+        // 4. Shared group attachments path is allowed by static asset allowlist
+        assert!(allowed_asset(Path::new(
+            "bots/groups/bgr_123/attachments/gatt_1_chart.png"
+        )));
+        assert!(!allowed_asset(Path::new(
+            "bots/groups/bgr_123/GROUP_MEMORY.md"
+        )));
     }
 }

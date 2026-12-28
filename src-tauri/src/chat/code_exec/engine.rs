@@ -49,7 +49,7 @@ const ABORT_CPU_LIMIT: u8 = 2;
 const ABORT_WALL_TIMEOUT: u8 = 3;
 
 const TS_SYNTAX_HINT: &str =
-    "code_exec executes plain ES2023 JavaScript; remove TypeScript type annotations.";
+    "code_exec executes ES2023 JavaScript (type-only TS annotations are stripped, but runtime TS syntax like `enum`/`namespace` is unsupported).";
 
 static ACTIVE_SCRIPT_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_SCRIPTS)));
@@ -650,20 +650,72 @@ fn run_vm_blocking(
         eval_opts.filename = Some("code_exec.js".to_string());
 
         cpu.begin_slice();
-        let async_fn: Function<'_> = match ctx.eval_with_options(wrapped, eval_opts) {
+        let async_fn: Function<'_> = match ctx.eval_with_options(wrapped.clone(), eval_opts) {
             Ok(f) => f,
-            Err(err) => {
-                cpu.end_slice();
-                return build_err_from_qjs(
-                    &ctx,
-                    rt_ptr,
-                    heap_limit,
-                    err,
-                    &config,
-                    &abort_reason,
-                    &state,
-                    &cpu,
-                );
+            Err(first_err) => {
+                // Zero-overhead fallback: only when QuickJS rejects syntax, try erasing
+                // type-only TypeScript annotations via the already-bundled tree-sitter-typescript
+                // parser (preserving exact line numbers) and re-compile once.
+                let mut retry_fn: Option<Function<'_>> = None;
+                let first_exc = if matches!(first_err, QjsError::Exception) {
+                    let exc = ctx.catch();
+                    let is_syntax_err = exc
+                        .as_object()
+                        .and_then(|o| read_data_string_prop_safe(o, "name"))
+                        .as_deref()
+                        == Some("SyntaxError");
+                    if is_syntax_err {
+                        if let Some(stripped) = strip_typescript_types_with_tree_sitter(&wrapped) {
+                            let mut retry_opts = EvalOptions::default();
+                            retry_opts.global = true;
+                            retry_opts.strict = true;
+                            retry_opts.filename = Some("code_exec.js".to_string());
+                            if let Ok(f) = ctx.eval_with_options(stripped, retry_opts) {
+                                retry_fn = Some(f);
+                            } else {
+                                // Discard retry exception and surface the original SyntaxError.
+                                let _ = ctx.catch();
+                            }
+                        }
+                    }
+                    Some(exc)
+                } else {
+                    None
+                };
+                match retry_fn {
+                    Some(f) => f,
+                    None => {
+                        cpu.end_slice();
+                        if let Some(exc) = first_exc {
+                            let (date_fn, bigint_fn) = {
+                                let st = state.borrow();
+                                (st.date_to_iso.clone(), st.bigint_to_str.clone())
+                            };
+                            return build_err_from_value(
+                                &ctx,
+                                rt_ptr,
+                                heap_limit,
+                                exc,
+                                &config,
+                                &abort_reason,
+                                &state,
+                                &cpu,
+                                date_fn.as_ref(),
+                                bigint_fn.as_ref(),
+                            );
+                        }
+                        return build_err_from_qjs(
+                            &ctx,
+                            rt_ptr,
+                            heap_limit,
+                            first_err,
+                            &config,
+                            &abort_reason,
+                            &state,
+                            &cpu,
+                        );
+                    }
+                }
             }
         };
 
@@ -1218,12 +1270,28 @@ const PRELUDE_JS: &str = r#"(function(hostCall, consoleObj, inspectFn, exactWire
     const toolMap = CapturedObjectCreate(null);
     const collisionSet = CapturedObjectCreate(null);
     const fnCache = CapturedObjectCreate(null);
+    const nsMap = CapturedObjectCreate(null);
+    const nsProxyCache = CapturedObjectCreate(null);
     const exposedKeys = [];
 
     for (let i = 0; i < exactWireNames.length; i++) {
         const wire = exactWireNames[i];
         toolMap[wire] = wire;
         exposedKeys[exposedKeys.length] = wire;
+        if (wire.indexOf("mcp__") === 0) {
+            const rest = wire.slice(5);
+            const sep = rest.indexOf("__");
+            if (sep > 0 && sep + 2 < rest.length) {
+                const srv = rest.slice(0, sep);
+                const toolName = rest.slice(sep + 2);
+                let bucket = nsMap[srv];
+                if (bucket === undefined) {
+                    bucket = CapturedObjectCreate(null);
+                    nsMap[srv] = bucket;
+                }
+                bucket[toolName] = wire;
+            }
+        }
     }
     for (let i = 0; i < aliasIdents.length; i++) {
         const ident = aliasIdents[i];
@@ -1263,6 +1331,68 @@ const PRELUDE_JS: &str = r#"(function(hostCall, consoleObj, inspectFn, exactWire
         return fn;
     }
 
+    function getOrMakeNsProxy(serverName) {
+        let proxy = nsProxyCache[serverName];
+        if (proxy !== undefined) return proxy;
+        const bucket = nsMap[serverName];
+        const bucketKeys = [];
+        for (const k in bucket) {
+            bucketKeys[bucketKeys.length] = k;
+        }
+        const target = CapturedObjectCreate(null);
+        proxy = new CapturedProxy(target, {
+            get(_t, prop) {
+                if (typeof prop === "symbol") {
+                    if (prop === SymbolToStringTag) return "ToolsNamespace";
+                    return undefined;
+                }
+                if (prop === "then" || prop === "catch" || prop === "finally" || prop === "toJSON") {
+                    return undefined;
+                }
+                const wire = bucket[prop];
+                if (wire !== undefined) {
+                    return getOrMakeToolFn(wire);
+                }
+                return function() {
+                    const err = new CapturedError(
+                        "Unknown tool \"" + prop + "\" on MCP server \"" + serverName + "\"."
+                    );
+                    err.name = "UnknownToolError";
+                    return CapturedPromiseReject(err);
+                };
+            },
+            has(_t, prop) {
+                return typeof prop === "string" && bucket[prop] !== undefined;
+            },
+            ownKeys() {
+                const copy = [];
+                for (let i = 0; i < bucketKeys.length; i++) {
+                    copy[i] = bucketKeys[i];
+                }
+                return copy;
+            },
+            getOwnPropertyDescriptor(_t, prop) {
+                if (typeof prop === "string" && bucket[prop] !== undefined) {
+                    return {
+                        enumerable: true,
+                        configurable: true,
+                        writable: false,
+                        value: getOrMakeToolFn(bucket[prop]),
+                    };
+                }
+                return undefined;
+            },
+            set() {
+                throw new CapturedError("tools namespace is read-only");
+            },
+            deleteProperty() {
+                throw new CapturedError("tools namespace is read-only");
+            },
+        });
+        nsProxyCache[serverName] = proxy;
+        return proxy;
+    }
+
     const toolsTarget = CapturedObjectCreate(null);
     const toolsProxy = new CapturedProxy(toolsTarget, {
         get(_target, prop) {
@@ -1285,6 +1415,9 @@ const PRELUDE_JS: &str = r#"(function(hostCall, consoleObj, inspectFn, exactWire
                     err.name = "UnknownToolError";
                     return CapturedPromiseReject(err);
                 };
+            }
+            if (nsMap[prop] !== undefined) {
+                return getOrMakeNsProxy(prop);
             }
             return function() {
                 const err = new CapturedError("Unknown tool \"" + prop + "\"." + availableHint);
@@ -1751,8 +1884,113 @@ fn has_typescript_syntax_clues(source: &str, err_msg: &str) -> bool {
     }
     contains_keyword_prefix(source, "interface ")
         || contains_keyword_prefix(source, "type ")
+        || contains_keyword_prefix(source, "enum ")
+        || contains_keyword_prefix(source, "namespace ")
         || contains_keyword_prefix(err_msg, "interface ")
         || contains_keyword_prefix(err_msg, "type ")
+        || contains_keyword_prefix(err_msg, "enum ")
+        || contains_keyword_prefix(err_msg, "namespace ")
+}
+
+/// Erases type-only TypeScript AST spans using the already-bundled `tree-sitter-typescript`
+/// grammar, replacing erased non-newline bytes with ASCII spaces so line numbers stay exact.
+/// Returns `None` when no TS-only spans were found.
+fn strip_typescript_types_with_tree_sitter(source: &str) -> Option<String> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+        .ok()?;
+    let tree = parser.parse(source, None)?;
+    let mut erase_ranges: Vec<(usize, usize)> = Vec::new();
+    collect_ts_erase_ranges(tree.root_node(), &mut erase_ranges);
+    if erase_ranges.is_empty() {
+        return None;
+    }
+    let mut bytes = source.as_bytes().to_vec();
+    let mut changed = false;
+    for (start, end) in erase_ranges {
+        let s = start.min(bytes.len());
+        let e = end.min(bytes.len());
+        for b in &mut bytes[s..e] {
+            if *b != b'\n' && *b != b'\r' && *b != b' ' {
+                *b = b' ';
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn collect_ts_erase_ranges(node: tree_sitter::Node<'_>, out: &mut Vec<(usize, usize)>) {
+    match node.kind() {
+        "type_annotation"
+        | "type_predicate_annotation"
+        | "opting_type_annotation"
+        | "omitting_type_annotation"
+        | "type_arguments"
+        | "type_parameters"
+        | "interface_declaration"
+        | "type_alias_declaration"
+        | "ambient_declaration"
+        | "implements_clause"
+        | "accessibility_modifier"
+        | "override_modifier" => {
+            out.push((node.start_byte(), node.end_byte()));
+            return;
+        }
+        "as_expression" | "satisfies_expression" | "non_null_expression" => {
+            if let Some(expr) = node.child(0) {
+                collect_ts_erase_ranges(expr, out);
+                out.push((expr.end_byte(), node.end_byte()));
+                return;
+            }
+        }
+        "type_assertion" => {
+            // Angle-bracket cast `<Type>expr`: erase `<Type>`, recurse into `expr`.
+            if let Some(expr) = u32::try_from(node.child_count().saturating_sub(1))
+                .ok()
+                .and_then(|idx| node.child(idx))
+            {
+                out.push((node.start_byte(), expr.start_byte()));
+                collect_ts_erase_ranges(expr, out);
+                return;
+            }
+        }
+        "required_parameter" | "optional_parameter" => {
+            // Only erase the optional `?` marker and type annotations; never erase TS
+            // constructor parameter properties (`private`/`public`/`protected`/`readonly`)
+            // because those generate runtime `this.x = x` assignments.
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.kind() == "?" {
+                    out.push((child.start_byte(), child.end_byte()));
+                } else if child.kind() != "accessibility_modifier" && child.kind() != "readonly" {
+                    collect_ts_erase_ranges(child, out);
+                }
+            }
+            return;
+        }
+        "public_field_definition" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if matches!(child.kind(), "readonly" | "?" | "!") {
+                    out.push((child.start_byte(), child.end_byte()));
+                } else {
+                    collect_ts_erase_ranges(child, out);
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_ts_erase_ranges(child, out);
+    }
 }
 
 fn contains_keyword_prefix(text: &str, keyword: &str) -> bool {
@@ -2571,6 +2809,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_server_namespace_and_collision_safe_raw_aliases() {
+        let mut cfg = base_config(
+            r#"
+            const [nsGh, nsGl, uniqueRaw] = await Promise.all([
+                tools.github.list_issues({ q: "a" }),
+                tools.gitlab.list_issues({ q: "b" }),
+                tools.list_tickets({ page: 1 }),
+            ]);
+            let ambiguousErr = null;
+            try { await tools.list_issues({}); } catch (e) { ambiguousErr = e.message; }
+            let missingNsTool = null;
+            try { await tools.github.nope({}); } catch (e) { missingNsTool = e.message; }
+            return { nsGh, nsGl, uniqueRaw, ambiguousErr, missingNsTool, ghKeys: Object.keys(tools.github) };
+            "#,
+        );
+        cfg.tool_names = vec![
+            (
+                "mcp__github__list_issues".into(),
+                "mcp__github__list_issues".into(),
+            ),
+            ("list_issues".into(), "mcp__github__list_issues".into()),
+            (
+                "mcp__gitlab__list_issues".into(),
+                "mcp__gitlab__list_issues".into(),
+            ),
+            ("list_issues".into(), "mcp__gitlab__list_issues".into()),
+            (
+                "mcp__tracker__list_tickets".into(),
+                "mcp__tracker__list_tickets".into(),
+            ),
+            ("list_tickets".into(), "mcp__tracker__list_tickets".into()),
+        ];
+
+        let mut vm = spawn_vm(cfg).await.expect("spawn_vm");
+        let mut final_res = None;
+        while let Some(req) = vm.req_rx.recv().await {
+            match req {
+                VmRequest::ToolCall { id, name, args } => {
+                    vm.resp_tx
+                        .send(VmResponse::ToolResult {
+                            id,
+                            ok: true,
+                            payload: json!({ "wire": name, "args": args }),
+                        })
+                        .unwrap();
+                }
+                VmRequest::Console { .. } => {}
+                VmRequest::Done(res) => {
+                    final_res = Some(res);
+                    break;
+                }
+            }
+        }
+        let _ = (&mut vm.join).await;
+
+        match final_res.expect("Done") {
+            ScriptResult::Ok { value: Some(v), .. } => {
+                assert_eq!(v["nsGh"]["wire"], "mcp__github__list_issues");
+                assert_eq!(v["nsGl"]["wire"], "mcp__gitlab__list_issues");
+                assert_eq!(v["uniqueRaw"]["wire"], "mcp__tracker__list_tickets");
+                assert!(v["ambiguousErr"].as_str().unwrap().contains("Ambiguous"));
+                assert!(v["missingNsTool"]
+                    .as_str()
+                    .unwrap()
+                    .contains("MCP server \"github\""));
+                assert_eq!(v["ghKeys"], json!(["list_issues"]));
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn infinite_loop_cpu_interrupt() {
         let mut cfg = base_config("while (true) {}");
         cfg.cpu_budget_ms = 120;
@@ -2909,24 +3219,78 @@ mod tests {
             other => panic!("expected Ok, got {other:?}"),
         }
 
-        // TypeScript annotation SyntaxError gets 1-line self-healing hint + preserves line 1.
-        for ts_snippet in [
-            "const x: string = 'hi';",
-            "const n: number = 1;",
-            "interface Foo { a: number }",
-            "type Bar = string;",
-            "const y = (1 as number);",
+        // Type-only TypeScript annotations are transparently stripped via tree-sitter-typescript
+        // on the SyntaxError fallback path while preserving exact line numbers.
+        let ts_ok = run_simple(base_config(
+            r#"
+            interface Item { name: string; count: number }
+            type Summary = { total: number; first: string };
+            const items: Item[] = [{ name: "a", count: 2 }, { name: "b", count: 3 }];
+            const map = new Map<string, number>();
+            for (const item of items) { map.set(item.name, item.count); }
+            function sum(list: Item[], extra?: number): number {
+                return list.reduce((acc: number, it: Item) => acc + it.count, extra ?? 0);
+            }
+            const total = (sum(items) as unknown as number);
+            const first = items[0]!.name;
+            const names = ["x", null, "y"].filter((s): s is string => typeof s === "string");
+            const id = <T,>(v: T): T => v;
+            const cfg = { ok: true } as const satisfies { ok: boolean };
+            const out: Summary = { total: id(total), first };
+            return { ...out, names, ok: cfg.ok };
+            "#,
+        ))
+        .await;
+        match ts_ok {
+            ScriptResult::Ok { value: Some(v), .. } => {
+                assert_eq!(
+                    v,
+                    json!({ "total": 5, "first": "a", "names": ["x", "y"], "ok": true })
+                );
+            }
+            other => panic!("expected type-only TS script to succeed, got {other:?}"),
+        }
+
+        // Line numbers remain exact after multi-line TS interface/type erasure.
+        let ts_line_err = run_simple(base_config(
+            "interface Header {\n  a: number;\n  b: string;\n}\nconst x: number = 1;\nthrow new Error('boom-line-6');",
+        ))
+        .await;
+        match ts_line_err {
+            ScriptResult::Err {
+                kind,
+                message,
+                stack,
+                ..
+            } => {
+                assert_eq!(kind, "Error");
+                assert!(message.contains("boom-line-6"));
+                assert!(
+                    stack.as_deref().unwrap_or("").contains("code_exec.js:6"),
+                    "expected stack frame at line 6, got: {stack:?}"
+                );
+            }
+            other => panic!("expected runtime Error at line 6, got {other:?}"),
+        }
+
+        // Unsupported runtime TS constructs (enum / namespace / parameter properties) still fail with SyntaxError + hint.
+        for ts_runtime_snippet in [
+            "enum Color { Red = 1, Blue = 2 }",
+            "namespace Foo { export const x = 1; }",
+            "class Box { constructor(private val: number) {} }",
         ] {
-            let err = run_simple(base_config(ts_snippet)).await;
+            let err = run_simple(base_config(ts_runtime_snippet)).await;
             match err {
                 ScriptResult::Err { kind, message, .. } => {
-                    assert_eq!(kind, "SyntaxError", "snippet={ts_snippet}");
+                    assert_eq!(kind, "SyntaxError", "snippet={ts_runtime_snippet}");
                     assert!(
                         message.contains(TS_SYNTAX_HINT),
-                        "expected TS hint for `{ts_snippet}`, got: {message}"
+                        "expected TS hint for `{ts_runtime_snippet}`, got: {message}"
                     );
                 }
-                other => panic!("expected SyntaxError for `{ts_snippet}`, got {other:?}"),
+                other => {
+                    panic!("expected SyntaxError for `{ts_runtime_snippet}`, got {other:?}")
+                }
             }
         }
 

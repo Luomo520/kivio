@@ -1898,6 +1898,30 @@ impl OrchestrationQueue {
         })
     }
 
+    /// Releases a finished Bot Group turn attempt (`bgt_op_*`) from the orchestration queue so an
+    /// in-place retry or teammate reassignment can re-enqueue using the same stable `operation_id`.
+    pub(crate) fn release_finished_group_attempt(&self, id: &str) -> Result<(), String> {
+        if !crate::bots::group_mentions::is_bot_group_operation_id(id) {
+            return Err("Invalid group turn operation id".into());
+        }
+        let mut state = self.state.lock().unwrap();
+        let Some(job) = state.snapshot.request(
+            super::orchestration::BOT_EVENT_OWNER,
+            &format!("bot-peer:{id}"),
+        ) else {
+            return Ok(());
+        };
+        if job.status.is_pending() {
+            return Err("上一次群回合仍在执行".into());
+        }
+        let thread = job.thread_id.clone();
+        self.commit(&mut state, |snapshot| {
+            if let Some(q) = snapshot.threads.get_mut(&thread) {
+                q.messages.retain(|m| m.id != id);
+            }
+        })
+    }
+
     pub(crate) fn lookup_request(&self, owner: &str, request_id: &str) -> Option<QueuedMessage> {
         self.state
             .lock()
@@ -2054,10 +2078,12 @@ impl OrchestrationQueue {
         })
     }
 
-    // A host-generated remote envelope may contain both the 32 KiB original
-    // and its answer. Never widen the limit for user-supplied request IDs.
+    // A host-generated remote envelope or group context packet may carry structured
+    // history/summary up to 96 KiB. Never widen the limit for user-supplied request IDs.
     pub(crate) fn validate_peer_submission(text: &str, message_id: &str) -> Result<(), String> {
-        if crate::bots::remote::is_remote_message(message_id) {
+        if crate::bots::remote::is_remote_message(message_id)
+            || crate::bots::group_mentions::is_bot_group_operation_id(message_id)
+        {
             validate_text_limit(text, PEER_SUBMISSION_MAX_BYTES)
         } else {
             validate_text(text)

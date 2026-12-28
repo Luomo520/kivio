@@ -17,6 +17,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  Users,
 } from 'lucide-react'
 import { api } from '../../api/tauri'
 import type {
@@ -40,6 +41,7 @@ import { useClampedMenuPosition } from '../useClampedMenuPosition'
 import { usePopoverMenu } from '../usePopoverMenu'
 import { BuiltinModelSelectField, BuiltinThinkingSelectField } from '../RuntimeConfigFields'
 import { ScheduledRuntimeFields } from './ScheduledRuntimeFields'
+import { useBotsSnapshot } from '../bots/botsStore'
 import type { ChatProject, ConversationListItem, ConversationSearchHit, ThinkingLevel } from '../types'
 import { ScheduleDialog } from './ScheduleDialog'
 import {
@@ -309,6 +311,18 @@ function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenCon
   </div>
 }
 
+function parseGroupConversationTarget(conversationId?: string | null): { groupId: string; threadId: string | null } | null {
+  if (!conversationId || !conversationId.startsWith('group:')) return null
+  const rest = conversationId.slice('group:'.length)
+  if (!rest) return null
+  const colonIdx = rest.indexOf(':')
+  if (colonIdx < 0) return { groupId: rest, threadId: null }
+  return {
+    groupId: rest.slice(0, colonIdx),
+    threadId: rest.slice(colonIdx + 1) || null,
+  }
+}
+
 export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialTab = 'settings', onOpenConversation, registerLeaveGuard }: {
   task: ScheduledTask | null
   template?: {
@@ -326,6 +340,10 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
 }) {
   const t = useT()
   const lang = useLang()
+  const zh = lang === 'zh'
+  const { groupRooms = [] } = useBotsSnapshot()
+  const activeGroupRooms = useMemo(() => groupRooms.filter((g) => !g.archived), [groupRooms])
+  const initialGroupTarget = useMemo(() => parseGroupConversationTarget(task?.conversationId), [task?.conversationId])
   const [name, setName] = useState(task?.name ?? template?.name ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? template?.prompt ?? '')
   const [schedule, setSchedule] = useState<ScheduledTaskSchedule>(task?.schedule ?? template?.schedule ?? defaultSchedule('daily'))
@@ -344,11 +362,18 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
   const [precheckTimeout, setPrecheckTimeout] = useState<number>(
     task?.precheck?.timeoutSeconds ?? template?.precheck?.timeoutSeconds ?? 60,
   )
-  const [targetKind, setTargetKind] = useState<ScheduledTaskTarget['kind']>(task ? 'conversation' : 'newConversation')
+  const [targetKind, setTargetKind] = useState<ScheduledTaskTarget['kind']>(
+    initialGroupTarget ? 'groupRoom' : task ? 'conversation' : 'newConversation',
+  )
   const [newTarget, setNewTarget] = useState<Extract<ScheduledTaskTarget, { kind: 'newConversation' }>>({ kind: 'newConversation' })
   const [existingTarget, setExistingTarget] = useState<Extract<ScheduledTaskTarget, { kind: 'conversation' }>>(
-    { kind: 'conversation', conversationId: task?.conversationId ?? '' },
+    { kind: 'conversation', conversationId: initialGroupTarget ? '' : (task?.conversationId ?? '') },
   )
+  const [groupTarget, setGroupTarget] = useState<Extract<ScheduledTaskTarget, { kind: 'groupRoom' }>>({
+    kind: 'groupRoom',
+    groupId: initialGroupTarget?.groupId ?? activeGroupRooms[0]?.id ?? '',
+    threadId: initialGroupTarget?.threadId ?? null,
+  })
   const [enabled, setEnabled] = useState(task?.enabled ?? true)
   const [providerIdOverride, setProviderIdOverride] = useState<string | null>(task?.providerIdOverride ?? null)
   const [modelOverride, setModelOverride] = useState<string | null>(task?.modelOverride ?? null)
@@ -372,7 +397,12 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
   const fieldId = useId()
   const savedId = useRef(task?.id)
   const scheduleDrafts = useRef<Partial<Record<ScheduledTaskSchedule['kind'], ScheduledTaskSchedule>>>({})
-  const target = targetKind === 'newConversation' ? newTarget : existingTarget
+  const target: ScheduledTaskTarget =
+    targetKind === 'newConversation'
+      ? newTarget
+      : targetKind === 'groupRoom'
+        ? groupTarget
+        : existingTarget
   const normalizedPrecheck: ScheduledTaskPrecheck | null = schedule.kind !== 'webhook' && precheckCommand.trim()
     ? { command: precheckCommand.trim(), timeoutSeconds: precheckTimeout }
     : null
@@ -518,12 +548,22 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
   const canSave = !saving && previewReady && !preview?.error
   const nameError = submitted && !name.trim() ? t.chatSchedulesNameRequired : ''
   const promptError = submitted && !prompt.trim() ? t.chatSchedulesPromptRequired : ''
-  const targetError = submitted && target.kind === 'conversation' && !target.conversationId ? t.chatSchedulesConversationRequired : ''
+  const targetError =
+    submitted && target.kind === 'conversation' && !target.conversationId
+      ? t.chatSchedulesConversationRequired
+      : submitted && target.kind === 'groupRoom' && !target.groupId
+        ? (zh ? '请选择目标群聊房间' : 'Select a target Bot Group')
+        : ''
   const save = async (run = false) => {
     const view = environmentView()
     if (!canSave) return
     setSubmitted(true)
-    if (!name.trim() || !prompt.trim() || (target.kind === 'conversation' && !target.conversationId)) { setTab('settings'); return }
+    if (
+      !name.trim()
+      || !prompt.trim()
+      || (target.kind === 'conversation' && !target.conversationId)
+      || (target.kind === 'groupRoom' && !target.groupId)
+    ) { setTab('settings'); return }
     setSaving(true)
     setError('')
     try {
@@ -544,9 +584,17 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
       })
       if (view !== environmentView()) return
       savedId.current = saved.id
-      const boundTarget = { kind: 'conversation' as const, conversationId: saved.conversationId }
-      setExistingTarget(boundTarget)
-      setTargetKind('conversation')
+      const savedGroup = parseGroupConversationTarget(saved.conversationId)
+      const boundTarget: ScheduledTaskTarget = savedGroup
+        ? { kind: 'groupRoom', groupId: savedGroup.groupId, threadId: savedGroup.threadId }
+        : { kind: 'conversation', conversationId: saved.conversationId }
+      if (boundTarget.kind === 'groupRoom') {
+        setGroupTarget(boundTarget)
+        setTargetKind('groupRoom')
+      } else {
+        setExistingTarget(boundTarget)
+        setTargetKind('conversation')
+      }
       setChoosingConversation(false)
       baseline.current = JSON.stringify({
         name,
@@ -1190,12 +1238,25 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                   {[
                     { kind: 'newConversation' as const, label: t.chatSchedulesNewConversation, hint: t.chatSchedulesNewConversationHint, Icon: Plus },
                     { kind: 'conversation' as const, label: t.chatSchedulesExistingConversation, hint: t.chatSchedulesExistingConversationHint, Icon: MessageSquare },
+                    ...(activeGroupRooms.length > 0 || initialGroupTarget
+                      ? [{
+                          kind: 'groupRoom' as const,
+                          label: zh ? 'Bot 群聊房间' : 'Bot Group Room',
+                          hint: zh ? '到点向指定数字员工群聊发送指令' : 'Post prompt into a Bot Group room',
+                          Icon: Users,
+                        }]
+                      : []),
                   ].map(({ kind, label, hint, Icon }) => (
                     <button
                       key={kind}
                       type="button"
                       aria-pressed={targetKind === kind}
-                      onClick={() => setTargetKind(kind)}
+                      onClick={() => {
+                        setTargetKind(kind)
+                        if (kind === 'groupRoom' && !groupTarget.groupId && activeGroupRooms[0]) {
+                          setGroupTarget({ kind: 'groupRoom', groupId: activeGroupRooms[0].id, threadId: null })
+                        }
+                      }}
                       className="kv-task-target-card"
                     >
                       <span className="kv-task-target-card-head">
@@ -1213,6 +1274,45 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                 <div className="kv-task-panel-body">
                   {targetKind === 'newConversation' ? (
                     <ScheduledRuntimeFields target={newTarget} onChange={setNewTarget} projectField={projectField} />
+                  ) : targetKind === 'groupRoom' ? (
+                    <div className="kv-task-field">
+                      <span className="kv-task-field-label">{zh ? '选择目标群聊房间' : 'Select Bot Group Room'}</span>
+                      <Select
+                        value={groupTarget.groupId}
+                        ariaLabel={zh ? '选择目标群聊房间' : 'Select Bot Group Room'}
+                        onChange={(nextGroupId) =>
+                          setGroupTarget({ kind: 'groupRoom', groupId: nextGroupId, threadId: null })
+                        }
+                        options={groupRooms.map((g) => ({
+                          value: g.id,
+                          label: g.archived ? `${g.name} (${zh ? '已归档' : 'Archived'})` : g.name,
+                        }))}
+                      />
+                      {(() => {
+                        const chosenRoom = groupRooms.find((g) => g.id === groupTarget.groupId)
+                        if (!chosenRoom || chosenRoom.threads.length === 0) return null
+                        return (
+                          <div className="mt-2">
+                            <span className="kv-task-field-label">{zh ? '投递子话题（可选）' : 'Thread (optional)'}</span>
+                            <Select
+                              value={groupTarget.threadId ?? ''}
+                              ariaLabel={zh ? '投递子话题' : 'Target thread'}
+                              onChange={(val) =>
+                                setGroupTarget({ ...groupTarget, threadId: val || null })
+                              }
+                              options={[
+                                { value: '', label: zh ? '主房间' : 'Main room' },
+                                ...chosenRoom.threads.map((th) => ({
+                                  value: th.id,
+                                  label: th.title?.trim() || (zh ? '新话题' : 'Untitled Thread'),
+                                })),
+                              ]}
+                            />
+                          </div>
+                        )
+                      })()}
+                      {targetError && <p id={`${fieldId}-target-error`} className="kv-task-field-error" role="alert">{targetError}</p>}
+                    </div>
                   ) : (
                     <div className="kv-task-field">
                       <span className="kv-task-field-label">{t.chatSchedulesChooseConversation}</span>

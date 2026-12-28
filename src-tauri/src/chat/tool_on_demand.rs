@@ -437,11 +437,35 @@ fn format_compact_object_type(schema: &Value, depth: usize) -> String {
     format!("{{ {} }}", fields.join(", "))
 }
 
+fn native_return_signature(tool: &ChatToolDefinition) -> Option<&'static str> {
+    if tool.source != "native" {
+        return None;
+    }
+    match canonical_tool_name(&tool.name) {
+        "read" => Some("string"),
+        "glob" => Some("{ pattern: string, matches: { path: string }[], truncated: boolean }"),
+        "grep" => Some("{ matches?: { path: string, line: integer, text: string }[], files?: string[], truncated: boolean }"),
+        "bash" => Some("{ output: string, exit_code: integer, truncated: boolean }"),
+        "web_search" => Some("{ queries: string[], citations: { title: string, url: string, snippet?: string }[] }"),
+        "knowledge_search" => Some("{ hits: { citation: string, docName: string, score: number, text: string }[] }"),
+        _ => None,
+    }
+}
+
 /// Compact TypeScript-style callable signature for `tool_search` and `code_exec` schema hints.
+/// Includes compact return shape when the tool declares an MCP `output_schema` or is a core
+/// native tool with a deterministic return contract.
 pub(crate) fn format_compact_signature(tool: &ChatToolDefinition) -> String {
     let wire_name = tool.openai_tool_name();
     let params = format_compact_object_type(&tool.input_schema, 0);
-    format!("{wire_name}({params})")
+    if let Some(out_schema) = tool.output_schema.as_ref().filter(|v| !v.is_null()) {
+        let ret = compact_ts_type(out_schema, 0);
+        format!("{wire_name}({params}): {ret}")
+    } else if let Some(ret) = native_return_signature(tool) {
+        format!("{wire_name}({params}): {ret}")
+    } else {
+        format!("{wire_name}({params})")
+    }
 }
 
 fn concise_description(description: &str, max_chars: usize) -> String {
@@ -467,15 +491,158 @@ fn format_tool_schema(tool: &ChatToolDefinition) -> String {
     }
 }
 
-fn tokenize_query(raw: &str) -> Vec<String> {
-    raw.split(|c: char| !c.is_alphanumeric())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_lowercase)
-        .collect()
+/// Detailed schema rendering used when `tool_search` or `read tool://` resolves a single
+/// exact tool: preserves per-parameter descriptions and up to 32 properties so models can
+/// fill complex MCP / composite native tool arguments accurately on the first attempt.
+fn format_detailed_tool_schema(tool: &ChatToolDefinition) -> String {
+    let mut lines = vec![format_compact_signature(tool)];
+    let desc = concise_description(&tool.description, 360);
+    if !desc.is_empty() {
+        lines.push(format!("  {desc}"));
+    }
+    if let Some(props) = tool
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+    {
+        let required: std::collections::HashSet<&str> = tool
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut ordered: Vec<(&String, &Value, bool)> = props
+            .iter()
+            .map(|(k, v)| (k, v, required.contains(k.as_str())))
+            .collect();
+        ordered.sort_by_key(|(_, _, is_req)| !*is_req);
+
+        let mut param_lines = Vec::new();
+        for (key, prop_schema, is_req) in ordered.iter().take(32) {
+            let prop_desc = prop_schema
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|d| concise_description(d, 140))
+                .filter(|d| !d.is_empty());
+            let has_nested = prop_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|p| !p.is_empty());
+            if prop_desc.is_some() || has_nested || ordered.len() > 16 {
+                let opt = if *is_req { "" } else { "?" };
+                let ty = compact_ts_type(prop_schema, 1);
+                match prop_desc {
+                    Some(d) => param_lines.push(format!("  - {key}{opt}: {ty} — {d}")),
+                    None => param_lines.push(format!("  - {key}{opt}: {ty}")),
+                }
+            }
+        }
+        if ordered.len() > 32 {
+            param_lines.push(format!("  - ...(+{} more fields)", ordered.len() - 32));
+        }
+        if !param_lines.is_empty() {
+            lines.extend(param_lines);
+        }
+    }
+    lines.join("\n")
 }
 
-fn score_tool(tool: &ChatToolDefinition, query_lower: &str, tokens: &[String]) -> u32 {
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x3040..=0x30FF
+            | 0xAC00..=0xD7AF
+    )
+}
+
+fn tokenize_query(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut push_unique = |tok: String| {
+        if !tok.is_empty() && !tokens.contains(&tok) {
+            tokens.push(tok);
+        }
+    };
+
+    for segment in raw.split(|c: char| !c.is_alphanumeric()) {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let mut ascii_buf = String::new();
+        let mut cjk_run: Vec<char> = Vec::new();
+
+        let flush_ascii = |buf: &mut String, push: &mut dyn FnMut(String)| {
+            if !buf.is_empty() {
+                push(buf.to_lowercase());
+                buf.clear();
+            }
+        };
+        let flush_cjk = |run: &mut Vec<char>, push: &mut dyn FnMut(String)| {
+            if run.is_empty() {
+                return;
+            }
+            if run.len() >= 2 {
+                push(run.iter().collect());
+                for win in run.windows(2) {
+                    push(win.iter().collect());
+                }
+            } else {
+                push(run[0].to_string());
+            }
+            run.clear();
+        };
+
+        for ch in seg.chars() {
+            if is_cjk_char(ch) {
+                flush_ascii(&mut ascii_buf, &mut push_unique);
+                cjk_run.push(ch);
+            } else {
+                flush_cjk(&mut cjk_run, &mut push_unique);
+                ascii_buf.push(ch);
+            }
+        }
+        flush_ascii(&mut ascii_buf, &mut push_unique);
+        flush_cjk(&mut cjk_run, &mut push_unique);
+    }
+    tokens
+}
+
+fn compile_query_regex(clause: &str) -> Option<regex::Regex> {
+    let trimmed = clause.trim();
+    let pattern = if let Some(inner) = trimmed
+        .strip_prefix('/')
+        .and_then(|rest| rest.strip_suffix('/'))
+        .filter(|inner| !inner.is_empty())
+    {
+        inner
+    } else if trimmed
+        .chars()
+        .any(|c| matches!(c, '*' | '?' | '+' | '|' | '^' | '$' | '[' | '(' | '\\'))
+    {
+        trimmed
+    } else {
+        return None;
+    };
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .size_limit(64 * 1024)
+        .dfa_size_limit(64 * 1024)
+        .build()
+        .ok()
+}
+
+fn score_tool(
+    tool: &ChatToolDefinition,
+    query_lower: &str,
+    tokens: &[String],
+    query_regex: Option<&regex::Regex>,
+) -> u32 {
     let wire = tool.openai_tool_name().to_lowercase();
     let name = tool.name.to_lowercase();
     let server = tool
@@ -485,8 +652,28 @@ fn score_tool(tool: &ChatToolDefinition, query_lower: &str, tokens: &[String]) -
         .unwrap_or("")
         .to_lowercase();
     let desc = tool.description.to_lowercase();
+    let prop_keys: Vec<String> = tool
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().map(|k| k.to_lowercase()).collect())
+        .unwrap_or_default();
 
     let mut score = 0u32;
+    if let Some(re) = query_regex {
+        if re.is_match(&wire) || re.is_match(&name) {
+            score += 120;
+        }
+        if !server.is_empty() && re.is_match(&server) {
+            score += 50;
+        }
+        if re.is_match(&desc) {
+            score += 30;
+        }
+        if prop_keys.iter().any(|k| re.is_match(k)) {
+            score += 25;
+        }
+    }
     if wire == query_lower || name == query_lower {
         score += 200;
     } else if wire.contains(query_lower) || name.contains(query_lower) {
@@ -503,6 +690,9 @@ fn score_tool(tool: &ChatToolDefinition, query_lower: &str, tokens: &[String]) -
         }
         if !server.is_empty() && server.contains(token) {
             score += 20;
+        }
+        if prop_keys.iter().any(|k| k == token || k.contains(token)) {
+            score += 12;
         }
         if desc.contains(token) {
             score += 8;
@@ -542,9 +732,48 @@ pub(crate) fn search(tools: &[ChatToolDefinition], query: &str) -> String {
     search_callable(tools, query, is_on_demand)
 }
 
+/// Splits batch queries on `,`, `;`, or `\n` while preserving `/.../` regex literals and
+/// `{m,n}` regex quantifiers intact.
+fn split_search_clauses(cleaned: &str) -> Vec<&str> {
+    if cleaned.starts_with('/') && cleaned.ends_with('/') && cleaned.len() >= 2 {
+        return vec![cleaned];
+    }
+    let mut clauses = Vec::new();
+    let mut start = 0usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut escaped = false;
+    for (idx, ch) in cleaned.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ',' | ';' | '\n' if brace_depth == 0 && bracket_depth == 0 => {
+                let clause = clean_clause(&cleaned[start..idx]);
+                if !clause.is_empty() {
+                    clauses.push(clause);
+                }
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = clean_clause(&cleaned[start..]);
+    if !tail.is_empty() {
+        clauses.push(tail);
+    }
+    clauses
+}
+
 /// Filtered tool search supporting single queries, comma/semicolon-separated batch
-/// queries, and space-separated multi-tool/multi-keyword queries with compact
-/// TypeScript-style parameter signatures.
+/// queries, regex patterns, and space-separated multi-tool/multi-keyword queries with
+/// compact TypeScript-style parameter signatures.
 pub(crate) fn search_callable<F>(tools: &[ChatToolDefinition], query: &str, mut filter: F) -> String
 where
     F: FnMut(&ChatToolDefinition) -> bool,
@@ -561,16 +790,12 @@ where
         };
     }
 
-    let clauses: Vec<&str> = cleaned
-        .split([',', ';', '\n'])
-        .map(clean_clause)
-        .filter(|clause| !clause.is_empty())
-        .collect();
+    let clauses = split_search_clauses(cleaned);
 
     if clauses.len() == 1 {
         let single = clauses[0];
         if let Some(exact) = find_exact_in(&candidates, single) {
-            return format_tool_schema(exact);
+            return format_detailed_tool_schema(exact);
         }
         // Space-separated list of exact tool identifiers (e.g. "automation schedule" or "op_1 op_2").
         let whitespace_terms: Vec<&str> = single.split_whitespace().collect();
@@ -625,11 +850,12 @@ where
         }
         let query_lower = clause.to_lowercase();
         let tokens = tokenize_query(clause);
+        let query_regex = compile_query_regex(clause);
         let mut scored: Vec<(u32, &ChatToolDefinition)> = candidates
             .iter()
             .copied()
             .filter_map(|tool| {
-                let s = score_tool(tool, &query_lower, &tokens);
+                let s = score_tool(tool, &query_lower, &tokens, query_regex.as_ref());
                 (s > 0).then_some((s, tool))
             })
             .collect();
@@ -664,6 +890,10 @@ where
         };
     }
 
+    if combined.len() == 1 {
+        return format_detailed_tool_schema(combined[0].1);
+    }
+
     let mut blocks: Vec<String> = combined
         .into_iter()
         .take(limit)
@@ -683,7 +913,7 @@ pub(crate) fn read(tools: &[ChatToolDefinition], path: &str) -> Result<String, S
         return Ok(catalog(tools));
     }
     let tool = find(tools, name).ok_or_else(|| unavailable(name))?;
-    Ok(format_tool_schema(tool))
+    Ok(format_detailed_tool_schema(tool))
 }
 
 pub(crate) fn call_tool_search<'a>(
@@ -998,6 +1228,101 @@ mod tests {
         let filtered_empty = search_callable(&tools, "", |t| t.name != "automation");
         assert!(!filtered_empty.contains("automation:"));
         assert!(filtered_empty.contains("mcp__github__list_issues:"));
+    }
+
+    #[test]
+    fn exact_search_preserves_param_descriptions_output_schema_regex_and_cjk() {
+        crate::host_wiring::install_all_hosts();
+        let mut tools = vec![
+            native_read_file_tool(),
+            ChatToolDefinition {
+                id: "mcp__github__list_issues".into(),
+                name: "list_issues".into(),
+                description: "List GitHub repository issues.".into(),
+                source: "mcp".into(),
+                server_id: Some("github".into()),
+                server_name: Some("GitHub".into()),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "owner": { "type": "string", "description": "Repository owner login or org name" },
+                        "repo": { "type": "string", "description": "Repository slug name" }
+                    },
+                    "required": ["owner", "repo"]
+                }),
+                sensitive: false,
+                annotations: Some(serde_json::json!({ "deferLoading": true })),
+                output_schema: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "items": { "type": "array", "items": { "type": "object" } },
+                        "total": { "type": "integer" }
+                    },
+                    "required": ["items", "total"]
+                })),
+            },
+            ChatToolDefinition {
+                id: "mcp__feishu__create_reminder".into(),
+                name: "create_reminder".into(),
+                description: "创建飞书定时调度提醒与周期日程任务".into(),
+                source: "mcp".into(),
+                server_id: Some("feishu".into()),
+                server_name: Some("Feishu".into()),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "calendar_id": { "type": "string", "description": "Target calendar identifier" }
+                    },
+                    "required": ["calendar_id"]
+                }),
+                sensitive: false,
+                annotations: Some(serde_json::json!({ "deferLoading": true })),
+                output_schema: None,
+            },
+        ];
+        configure_tools(&mut tools, true);
+
+        // 1. Exact single-tool lookup includes output_schema return shape AND parameter descriptions.
+        let exact = search(&tools, "mcp__github__list_issues");
+        assert!(
+            exact.contains("mcp__github__list_issues({ owner: string, repo: string }): { items: Record<string, any>[], total: integer }"),
+            "unexpected exact signature with output_schema: {exact}"
+        );
+        assert!(exact.contains("- owner: string — Repository owner login or org name"));
+        assert!(exact.contains("- repo: string — Repository slug name"));
+
+        // 2. Regex query matches multiple tools by pattern (including `{m,n}` quantifier commas).
+        let re_hit = search(&tools, "/list_issues|create_reminder/");
+        assert!(re_hit.contains("mcp__github__list_issues("));
+        assert!(re_hit.contains("mcp__feishu__create_reminder("));
+        let re_quant = search(&tools, "/create_[a-z]{4,10}/");
+        assert!(re_quant.contains("mcp__feishu__create_reminder("));
+
+        // 2b. Core native tools expose deterministic return shapes via callable search.
+        let read_sig = search_callable(&tools, "read", |t| t.name == "read");
+        assert!(
+            read_sig.contains("): string"),
+            "expected native read return signature, got: {read_sig}"
+        );
+
+        // 3. CJK bigram matching finds Chinese descriptions even when words are non-contiguous.
+        let cjk_hit = search(&tools, "定时任务");
+        assert!(
+            cjk_hit.contains("mcp__feishu__create_reminder("),
+            "expected CJK bigram hit, got: {cjk_hit}"
+        );
+
+        // 4. Schema property key matching finds tools by parameter name.
+        let param_hit = search(&tools, "calendar_id");
+        assert!(
+            param_hit.contains("mcp__feishu__create_reminder("),
+            "expected schema property key hit, got: {param_hit}"
+        );
+        assert!(param_hit.contains("- calendar_id: string — Target calendar identifier"));
+
+        // 5. Invalid regex query gracefully degrades to token search without erroring.
+        let bad_re = search(&tools, "list_issues[unclosed");
+        assert!(bad_re.contains("mcp__github__list_issues("));
     }
 
     #[test]
